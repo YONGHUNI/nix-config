@@ -281,6 +281,7 @@ fn monitor(args: &[&str], tx: mpsc::Sender<()>) -> Result<Child> {
 fn cleanup(c: &Config) -> Result<()> {
     // ExecStopPost runs after the whole service cgroup is stopped, even on failure.
     if !path("owned").exists() { return Ok(()); }
+    if path("p2p-owner").exists() { return Err(err("P2P ownership marker present; refusing hostapd cleanup")); }
     let share_closed = clear("shared").is_ok(); // fail closed before touching forwarding/interface
     if !share_closed { eprintln!("Unable to close sharing set; removing AP immediately"); }
     remove("status.json"); remove("qr.txt");
@@ -423,13 +424,14 @@ fn main() {
         let c = Config::read()?;
         match env::args().nth(1).as_deref() {
             Some("direct") => start(&c,false),
-            Some("p2p-direct") => p2p::start(&c),
+            Some("p2p-direct") => p2p::start(&c,false),
+            Some("p2p-shared") => p2p::start(&c,true),
             Some("p2p-cleanup") => p2p::cleanup(&c),
             Some("shared") => start(&c,true),
             Some("cleanup") => cleanup(&c),
             Some("wifi") => start_wifi(&c),
             Some("wifi-cleanup") => cleanup_wifi(),
-            _ => Err(err("Usage: ipad-hotspotd wifi|direct|shared|cleanup|wifi-cleanup|p2p-direct|p2p-cleanup"))
+            _ => Err(err("Usage: ipad-hotspotd wifi|direct|shared|cleanup|wifi-cleanup|p2p-direct|p2p-shared|p2p-cleanup"))
         }
     })();
     if let Err(e) = result { eprintln!("ipad-hotspotd: {e}"); std::process::exit(1); }

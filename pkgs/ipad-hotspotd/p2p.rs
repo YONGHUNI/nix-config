@@ -138,20 +138,72 @@ fn go_info(iface: &str) -> Result<(String, Channel)> {
 const BLOCKS_80: [[u32;4];2] = [[5180,5200,5220,5240],[5745,5765,5785,5805]];
 const PREFERRED: [u32;2] = [5220,5745];
 
-fn allowed_80_frequencies(info: &str) -> Vec<u32> {
-    info.lines().filter_map(|line| {
-        let mut words=line.split_whitespace();
-        if words.next()!=Some("*") { return None; }
-        let freq=words.next()?;
-        if words.next()!=Some("MHz") || !words.next()?.starts_with('[') { return None; }
-        let freq=freq.strip_suffix(".0").unwrap_or(freq).parse::<u32>().ok()?;
-        let flags=line.to_ascii_lowercase();
-        if ["disabled","no ir","no-ir","passive scan","passive-scan","radar detection",
-            "no 80mhz","no 80 mhz","no-80mhz"].iter().any(|flag| flags.contains(flag)) {
-            return None;
+// Unlike `iw phy info`, `iw phy channels` exposes per-channel width
+// capabilities on a separate line. Missing width data is not permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChannelCapabilities {
+    number: u32,
+    freq: u32,
+    blocked: bool,
+    width20: bool,
+    ht40_plus: bool,
+    ht40_minus: bool,
+    width80: bool,
+}
+fn channel_capabilities(info: &str) -> Vec<ChannelCapabilities> {
+    let mut channels = Vec::<ChannelCapabilities>::new();
+    let mut current: Option<usize> = None;
+    for line in info.lines() {
+        let line = line.trim();
+        if line.starts_with("Band ") {
+            current = None;
+            continue;
         }
-        Some(freq)
-    }).collect()
+        if line.starts_with('*') {
+            current = None;
+            let mut words = line.split_whitespace();
+            if words.next() != Some("*") { continue; }
+            let Some(freq) = words.next().and_then(|s| {
+                s.strip_suffix(".0").unwrap_or(s).parse::<u32>().ok()
+            }) else { continue };
+            if words.next() != Some("MHz") { continue; }
+            let Some(number) = words.next().and_then(|s| {
+                s.strip_prefix('[')?.strip_suffix(']')?.parse::<u32>().ok()
+            }) else { continue };
+            // Limit this prototype to the existing 2.4 and 5 GHz bands.
+            if !(2400..2500).contains(&freq) && !(5000..5900).contains(&freq) {
+                continue;
+            }
+            let flags = line.to_ascii_lowercase();
+            channels.push(ChannelCapabilities {
+                number, freq,
+                blocked: flags.contains("disabled"),
+                width20: false, ht40_plus: false, ht40_minus: false, width80: false,
+            });
+            current = Some(channels.len() - 1);
+            continue;
+        }
+        let Some(index) = current else { continue };
+        let ch = &mut channels[index];
+        let lower = line.to_ascii_lowercase();
+        if ["disabled", "no ir", "no-ir", "passive scan", "passive-scan",
+            "no ibss", "radar detection"].iter().any(|flag| lower == *flag) {
+            ch.blocked = true;
+        }
+        if let Some(widths) = lower.strip_prefix("channel widths:") {
+            let tokens: Vec<_> = widths.split_whitespace().collect();
+            ch.width20 = tokens.contains(&"20mhz");
+            ch.ht40_plus = tokens.contains(&"ht40+");
+            ch.ht40_minus = tokens.contains(&"ht40-");
+            ch.width80 = tokens.contains(&"vht80");
+        }
+    }
+    channels
+}
+fn allowed_80_frequencies(info: &str) -> Vec<u32> {
+    channel_capabilities(info).into_iter()
+        .filter(|ch| !ch.blocked && ch.width80)
+        .map(|ch| ch.freq).collect()
 }
 fn center_80(freq: u32) -> Option<u32> {
     BLOCKS_80.iter().find(|block| block.contains(&freq)).map(|b| b[0]+30)
@@ -176,7 +228,7 @@ fn select_channel(c: &Config) -> Result<Channel> {
     if !name.strip_prefix("phy").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
         return Err(err("Unexpected Wi-Fi phy name"));
     }
-    let info=run(&["iw","phy",name,"info"])?;
+    let info=run(&["iw","phy",name,"channels"])?;
     let upstream=upstream_channel(c)?;
     let selected=choose_channel(upstream,&allowed_80_frequencies(&info))
         .ok_or_else(|| err("No supported non-DFS 80 MHz GO channel; use another display backend"))?;
@@ -516,8 +568,61 @@ mod tests {
         assert_eq!(choose_channel(None,&[]),None);
     }
     #[test] fn regulatory_flags() {
-        let info="* 5180.0 MHz [36] (22.0 dBm)\n* 5200.0 MHz [40] (disabled)\n* 5220.0 MHz [44] (22.0 dBm) (no IR)\n* 5240.0 MHz [48] (22.0 dBm) (no 80MHz)\n* 5260.0 MHz [52] (22.0 dBm) (radar detection)\n* 5745.0 MHz [149] (22.0 dBm)";
-        assert_eq!(allowed_80_frequencies(info),vec![5180,5745]);
+        let info = "Band 2:\n\
+            * 5180 MHz [36]\n\
+            Maximum TX power: 22.0 dBm\n\
+            Channel widths: 20MHz HT40+ VHT80\n\
+            * 5200 MHz [40] (disabled)\n\
+            * 5220 MHz [44]\n\
+            No IR\n\
+            Channel widths: 20MHz HT40+ VHT80\n\
+            * 5240 MHz [48]\n\
+            Channel widths: 20MHz HT40-\n\
+            * 5260 MHz [52]\n\
+            Radar detection\n\
+            Channel widths: 20MHz HT40+ VHT80\n\
+            * 5745 MHz [149]\n\
+            Channel widths: 20MHz HT40+ VHT80";
+        assert_eq!(allowed_80_frequencies(info), vec![5180,5745]);
+        let channels = channel_capabilities(info);
+        assert_eq!(channels[0], ChannelCapabilities {
+            number:36, freq:5180, blocked:false,
+            width20:true, ht40_plus:true, ht40_minus:false, width80:true
+        });
+        assert!(channels[1].blocked);
+        assert!(channels[2].blocked);
+        assert!(!channels[3].width80);
+        assert!(channels[3].ht40_minus);
+        assert!(channels[4].blocked);
+    }
+    #[test] fn regulatory_widths_and_missing_data() {
+        let info = "Band 1:\n\
+            * 2412 MHz [1]\n\
+            Channel widths: 20MHz HT40+\n\
+            * 2437 MHz [6]\n\
+            Passive scan\n\
+            Channel widths: 20MHz HT40+ HT40-\n\
+            * 2462 MHz [11]\n\
+            No IBSS\n\
+            Channel widths: 20MHz HT40-\n\
+            Band 2:\n\
+            * 5180.0 MHz [36]\n\
+            Channel widths: 20MHz\n\
+            * 5200 MHz [40]\n\
+            * 5220 MHz [44]\n\
+            Channel widths: VHT80\n\
+            Band 4:\n\
+            * 5955 MHz [1]\n\
+            Channel widths: 20MHz VHT80";
+        let channels = channel_capabilities(info);
+        assert_eq!(channels.len(), 6);
+        assert!(channels[0].width20 && channels[0].ht40_plus);
+        assert!(channels[1].blocked && channels[2].blocked);
+        assert!(channels[3].width20 && !channels[3].width80);
+        assert!(!channels[4].width20 && !channels[4].width80);
+        assert!(!channels[5].width20 && channels[5].width80);
+        assert_eq!(allowed_80_frequencies(info), vec![5220]);
+        assert!(allowed_80_frequencies("").is_empty());
     }
     #[test] fn restore_only_owned_forwarding() {
         for shared in [false,true] {

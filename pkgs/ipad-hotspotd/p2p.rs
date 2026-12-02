@@ -200,8 +200,8 @@ fn channel_capabilities(info: &str) -> Vec<ChannelCapabilities> {
     }
     channels
 }
-fn allowed_80_frequencies(info: &str) -> Vec<u32> {
-    channel_capabilities(info).into_iter()
+fn allowed_80_frequencies(channels: &[ChannelCapabilities]) -> Vec<u32> {
+    channels.iter()
         .filter(|ch| !ch.blocked && ch.width80)
         .map(|ch| ch.freq).collect()
 }
@@ -222,6 +222,73 @@ fn choose_channel(upstream: Option<Channel>, allowed: &[u32]) -> Option<Channel>
     // The existing policy only selects the two supported 5 GHz 80 MHz blocks.
     Some(Channel { number: (freq - 5000) / 5, freq, width: 80, center })
 }
+// Generate candidates without changing the 80 MHz-only startup policy yet.
+// Keep DFS excluded and restrict 5 GHz to the established non-DFS blocks
+// plus channel 165 at 20 MHz. Exclude 2.4 GHz channel 14.
+fn channel_candidates(upstream: Option<Channel>, caps: &[ChannelCapabilities]) -> Vec<Channel> {
+    let mut candidates = Vec::new();
+    let allowed80 = allowed_80_frequencies(caps);
+    if let Some(ch) = choose_channel(upstream, &allowed80) {
+        candidates.push(ch);
+    }
+
+    let mut order5 = Vec::new();
+    if let Some(ch) = upstream { order5.push(ch.freq); }
+    order5.extend(PREFERRED);
+    order5.extend(BLOCKS_80.into_iter().flatten());
+    order5.push(5825);
+    let usable20 = |freq: u32, number: u32| {
+        caps.iter().find(|ch| ch.freq == freq && ch.number == number &&
+            !ch.blocked && ch.width20)
+    };
+    for width in [80, 40, 20] {
+        for &freq in &order5 {
+            if freq != 5825 && !BLOCKS_80.iter().any(|b| b.contains(&freq)) {
+                continue;
+            }
+            let number = (freq - 5000) / 5;
+            let center = match width {
+                80 => {
+                    let Some(block) = BLOCKS_80.iter().find(|b| b.contains(&freq)) else { continue };
+                    if !block.iter().all(|f| allowed80.contains(f)) { continue; }
+                    block[0] + 30
+                }
+                40 => {
+                    let Some(block) = BLOCKS_80.iter().find(|b| b.contains(&freq)) else { continue };
+                    let Some(pair) = block.chunks_exact(2).find(|p| p.contains(&freq)) else { continue };
+                    let Some(lower) = usable20(pair[0], (pair[0] - 5000) / 5) else { continue };
+                    let Some(upper) = usable20(pair[1], (pair[1] - 5000) / 5) else { continue };
+                    // Conservative: both subchannels must be usable and
+                    // support their corresponding HT40 direction.
+                    if !lower.ht40_plus || !upper.ht40_minus { continue; }
+                    pair[0] + 10
+                }
+                20 => {
+                    if usable20(freq, number).is_none() { continue; }
+                    freq
+                }
+                _ => unreachable!(),
+            };
+            let ch = Channel { number, freq, width, center };
+            if !candidates.contains(&ch) { candidates.push(ch); }
+        }
+    }
+
+    let mut order24 = Vec::new();
+    if let Some(ch) = upstream { order24.push(ch.freq); }
+    order24.extend([2412, 2437, 2462]);
+    order24.extend((2412..=2472).step_by(5));
+    for freq in order24 {
+        if !(2412..=2472).contains(&freq) || (freq - 2412) % 5 != 0 {
+            continue;
+        }
+        let number = (freq - 2412) / 5 + 1;
+        if usable20(freq, number).is_none() { continue; }
+        let ch = Channel { number, freq, width: 20, center: freq };
+        if !candidates.contains(&ch) { candidates.push(ch); }
+    }
+    candidates
+}
 fn select_channel(c: &Config) -> Result<Channel> {
     let phy=fs::canonicalize(format!("/sys/class/net/{}/phy80211",c.wifi))?;
     let name=phy.file_name().and_then(|s| s.to_str()).ok_or_else(|| err("Missing Wi-Fi phy name"))?;
@@ -230,7 +297,15 @@ fn select_channel(c: &Config) -> Result<Channel> {
     }
     let info=run(&["iw","phy",name,"channels"])?;
     let upstream=upstream_channel(c)?;
-    let selected=choose_channel(upstream,&allowed_80_frequencies(&info))
+    let caps = channel_capabilities(&info);
+    let candidates = channel_candidates(upstream, &caps);
+    eprintln!("P2P GO candidates: 5 GHz 80 MHz={}, 40 MHz={}, 20 MHz={}; 2.4 GHz 20 MHz={}",
+        candidates.iter().filter(|ch| ch.width == 80).count(),
+        candidates.iter().filter(|ch| ch.width == 40).count(),
+        candidates.iter().filter(|ch| ch.freq >= 5000 && ch.width == 20).count(),
+        candidates.iter().filter(|ch| ch.freq < 2500).count());
+    // Phase 5.3 only generates candidates. Narrower GO startup is not enabled.
+    let selected = candidates.first().copied().filter(|ch| ch.width == 80)
         .ok_or_else(|| err("No supported non-DFS 80 MHz GO channel; use another display backend"))?;
     eprintln!("P2P GO startup selection: {} MHz (upstream primary: {})",
         selected.freq, upstream.map(|ch| ch.freq.to_string()).unwrap_or_else(|| "disconnected".into()));
@@ -583,7 +658,7 @@ mod tests {
             Channel widths: 20MHz HT40+ VHT80\n\
             * 5745 MHz [149]\n\
             Channel widths: 20MHz HT40+ VHT80";
-        assert_eq!(allowed_80_frequencies(info), vec![5180,5745]);
+        assert_eq!(allowed_80_frequencies(&channel_capabilities(info)), vec![5180,5745]);
         let channels = channel_capabilities(info);
         assert_eq!(channels[0], ChannelCapabilities {
             number:36, freq:5180, blocked:false,
@@ -621,8 +696,52 @@ mod tests {
         assert!(channels[3].width20 && !channels[3].width80);
         assert!(!channels[4].width20 && !channels[4].width80);
         assert!(!channels[5].width20 && channels[5].width80);
-        assert_eq!(allowed_80_frequencies(info), vec![5220]);
-        assert!(allowed_80_frequencies("").is_empty());
+        assert_eq!(allowed_80_frequencies(&channel_capabilities(info)), vec![5220]);
+        assert!(allowed_80_frequencies(&[]).is_empty());
+    }
+    #[test] fn candidate_priority_and_geometry() {
+        let caps = channel_capabilities(
+            "Band 2:\n\
+            * 5180 MHz [36]\nChannel widths: 20MHz HT40+ VHT80\n\
+            * 5200 MHz [40]\nChannel widths: 20MHz HT40- VHT80\n\
+            * 5220 MHz [44]\nChannel widths: 20MHz HT40+ VHT80\n\
+            * 5240 MHz [48]\nChannel widths: 20MHz HT40- VHT80\n\
+            * 5825 MHz [165]\nChannel widths: 20MHz\n\
+            Band 1:\n\
+            * 2412 MHz [1]\nChannel widths: 20MHz\n\
+            * 2437 MHz [6]\nChannel widths: 20MHz\n\
+            * 2484 MHz [14]\nChannel widths: 20MHz");
+        let candidates = channel_candidates(None, &caps);
+        assert_eq!(candidates.len(), 15);
+        assert_eq!(candidates[0], Channel {number:44,freq:5220,width:80,center:5210});
+        assert_eq!(candidates[4], Channel {number:44,freq:5220,width:40,center:5230});
+        assert_eq!(candidates[8], Channel {number:44,freq:5220,width:20,center:5220});
+        assert!(candidates.contains(&Channel {number:165,freq:5825,width:20,center:5825}));
+        assert_eq!(candidates[13], Channel {number:1,freq:2412,width:20,center:2412});
+        assert_eq!(candidates[14], Channel {number:6,freq:2437,width:20,center:2437});
+        let upstream = Channel {number:40,freq:5200,width:20,center:5200};
+        assert_eq!(channel_candidates(Some(upstream), &caps)[0],
+            Channel {number:40,freq:5200,width:80,center:5210});
+    }
+    #[test] fn candidate_restricted_widths() {
+        let mut caps = channel_capabilities(
+            "Band 2:\n\
+            * 5180 MHz [36]\nChannel widths: 20MHz HT40+\n\
+            * 5200 MHz [40]\nChannel widths: 20MHz HT40-\n\
+            * 5220 MHz [44]\nNo IR\nChannel widths: 20MHz HT40+ VHT80\n\
+            * 5240 MHz [48]\nChannel widths: 20MHz HT40- VHT80\n\
+            * 5260 MHz [52]\nRadar detection\nChannel widths: 20MHz\n\
+            Band 1:\n\
+            * 2437 MHz [6]\nChannel widths: 20MHz");
+        let candidates = channel_candidates(None, &caps);
+        assert_eq!(candidates[0], Channel {number:36,freq:5180,width:40,center:5190});
+        assert_eq!(candidates.len(), 6);
+        assert!(candidates.iter().all(|ch| ch.width != 80 && ch.freq != 5220 && ch.freq != 5260));
+        caps[1].ht40_minus = false;
+        assert!(channel_candidates(None, &caps).iter().all(|ch| ch.width == 20));
+        let only24 = channel_candidates(None, &caps[5..]);
+        assert_eq!(only24, vec![Channel {number:6,freq:2437,width:20,center:2437}]);
+        assert!(channel_candidates(None, &[]).is_empty());
     }
     #[test] fn restore_only_owned_forwarding() {
         for shared in [false,true] {

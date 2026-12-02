@@ -952,6 +952,99 @@ mod tests {
         assert!(test_reject_80(Some("0"),None).is_err());
         assert!(test_reject_80(Some(""),None).is_err());
     }
+    // Synthetic capability profiles, not national regulatory databases.
+    // Exhaust every availability mask for the two supported 80 MHz blocks
+    // under four width policies and two upstream states.
+    #[test] fn regulatory_candidate_matrix() {
+        let frequencies = [5180u32,5200,5220,5240,5745,5765,5785,5805];
+        let upstream = Channel {number:40,freq:5200,width:20,center:5200};
+        for mask in 0usize..256 {
+            for max_width in [80u32,40,20,0] {
+                let mut info = String::from("Band 2:\n");
+                for (i,&freq) in frequencies.iter().enumerate() {
+                    let number = (freq-5000)/5;
+                    info.push_str(&format!("* {freq} MHz [{number}]\n"));
+                    if mask & (1usize << i) == 0 {
+                        // Rotate through blocked reasons while retaining width
+                        // information to ensure it cannot override a restriction.
+                        info.push_str(["No IR\n","Radar detection\n","Disabled\n"][i%3]);
+                    }
+                    info.push_str("Channel widths:");
+                    if max_width >= 20 { info.push_str(" 20MHz"); }
+                    if max_width >= 40 {
+                        info.push_str(if i%2==0 {" HT40+"} else {" HT40-"});
+                    }
+                    if max_width >= 80 { info.push_str(" VHT80"); }
+                    info.push('\n');
+                }
+                info.push_str("Band 1:\n* 2412 MHz [1]\nChannel widths: 20MHz\n");
+                info.push_str("* 2437 MHz [6]\nChannel widths: 20MHz\n");
+                info.push_str("* 2462 MHz [11]\nNo IR\nChannel widths: 20MHz\n");
+                info.push_str("* 2472 MHz [13] (disabled)\n");
+                let caps = channel_capabilities(&info);
+                let expected80 = if max_width >= 80 {
+                    [0x0fusize,0xf0].iter().filter(|&&b| mask & b == b).count()*4
+                } else {0};
+                let expected40 = if max_width >= 40 {
+                    [0x03usize,0x0c,0x30,0xc0].iter().filter(|&&b| mask & b == b).count()*2
+                } else {0};
+                let expected20 = if max_width >= 20 {mask.count_ones() as usize} else {0};
+                for sta in [None,Some(upstream)] {
+                    let candidates = channel_candidates(sta,&caps);
+                    assert_eq!(candidates.iter().filter(|ch| ch.width==80).count(),expected80);
+                    assert_eq!(candidates.iter().filter(|ch| ch.width==40).count(),expected40);
+                    assert_eq!(candidates.iter().filter(|ch| ch.freq>=5000 && ch.width==20).count(),expected20);
+                    assert_eq!(candidates.iter().filter(|ch| ch.freq<2500).count(),2);
+                    let expected_first = if expected80>0 {(true,80)}
+                        else if expected40>0 {(true,40)}
+                        else if expected20>0 {(true,20)} else {(false,20)};
+                    let tier = |ch: &Channel| (ch.freq>=5000,ch.width);
+                    assert_eq!(tier(&candidates[0]),expected_first);
+                    let plan = attempt_plan(&candidates);
+                    assert_eq!(plan[0],candidates[0]);
+                    assert!(plan.len()<=8);
+                    for (i,ch) in candidates.iter().enumerate() {
+                        assert!(!candidates[..i].contains(ch));
+                        if ch.freq>=5000 {
+                            let pos = frequencies.iter().position(|f| *f==ch.freq).unwrap();
+                            assert_ne!(mask & (1usize<<pos),0);
+                            assert_eq!(ch.number,(ch.freq-5000)/5);
+                            let expected_center = match ch.width {
+                                80 => frequencies[(pos/4)*4]+30,
+                                40 => frequencies[(pos/2)*2]+10,
+                                20 => ch.freq,
+                                _ => unreachable!(),
+                            };
+                            assert_eq!(ch.center,expected_center);
+                        } else {
+                            assert!([2412,2437].contains(&ch.freq));
+                            assert_eq!(ch.width,20);
+                            assert_eq!(ch.center,ch.freq);
+                        }
+                    }
+                    for ch in &plan { assert!(candidates.contains(ch)); }
+                    for t in [(true,80),(true,40),(true,20),(false,20)] {
+                        let n = candidates.iter().filter(|ch| tier(ch)==t).count();
+                        assert_eq!(plan.iter().filter(|ch| tier(ch)==t).count(),n.min(2));
+                    }
+                }
+            }
+        }
+    }
+    #[test] fn regulatory_no_eligible_go() {
+        let info = "Band 1:\n\
+            * 2412 MHz [1]\nNo IR\nChannel widths: 20MHz\n\
+            * 2437 MHz [6] (disabled)\n\
+            * 2462 MHz [11]\n\
+            Band 2:\n\
+            * 5180 MHz [36]\nNo IR\nChannel widths: 20MHz HT40+ VHT80\n\
+            * 5260 MHz [52]\nRadar detection\nChannel widths: 20MHz\n\
+            Band 4:\n\
+            * 5955 MHz [1]\nChannel widths: 20MHz VHT80";
+        let candidates = channel_candidates(None,&channel_capabilities(info));
+        assert!(candidates.is_empty());
+        assert!(attempt_plan(&candidates).is_empty());
+    }
     #[test] fn restore_only_owned_forwarding() {
         for shared in [false,true] {
             for upstream in [false,true] {

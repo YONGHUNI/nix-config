@@ -11,6 +11,8 @@ const TABLE: &str = "ipad_display";
 const AP_COOLDOWN_MS: u64 = 5_000;
 const AP_ATTEMPTS_PER_WIDTH: u32 = 3;
 const AP_RETRY_DELAY: Duration = Duration::from_secs(2);
+const UPSTREAM_GRACE: Duration = Duration::from_secs(10);
+const UPSTREAM_RECHECK: Duration = Duration::from_millis(500);
 fn err(s: &str) -> Box<dyn std::error::Error> { io::Error::other(s.to_owned()).into() }
 fn path(s: &str) -> PathBuf { Path::new(RUN).join(s) }
 fn run(args: &[&str]) -> Result<String> {
@@ -109,9 +111,35 @@ fn parse_channel(info: &str) -> Result<Channel> {
     };
     Ok(Channel { number: get("channel")?, freq: words.get(2).ok_or_else(|| err("Missing frequency"))?.parse()?, width: get("width")?, center: get("center1")? })
 }
+fn link_connected(link: &str) -> Result<bool> {
+    if link.lines().any(|l| l.trim_start().starts_with("Connected to ")) { return Ok(true); }
+    if link.trim() == "Not connected." { return Ok(false); }
+    Err(err("Unexpected upstream Wi-Fi link status"))
+}
+fn upstream_channel(c: &Config) -> Result<Option<Channel>> {
+    if !link_connected(&run(&["iw","dev",&c.wifi,"link"])?)? { return Ok(None); }
+    let info = run(&["iw","dev",&c.wifi,"info"])?;
+    match parse_channel(&info) {
+        Ok(ch) => Ok(Some(ch)),
+        Err(e) => {
+            // A roam may begin between the link and info queries. Only an
+            // explicit disconnected status is eligible for the grace period.
+            if !link_connected(&run(&["iw","dev",&c.wifi,"link"])?)? { Ok(None) } else { Err(e) }
+        }
+    }
+}
 fn channel(c: &Config) -> Result<Channel> {
-    if !run(&["iw","dev",&c.wifi,"link"])?.contains("Connected to ") { return Err(err("Connect Gram to Wi-Fi first.")); }
-    parse_channel(&run(&["iw","dev",&c.wifi,"info"])?)
+    upstream_channel(c)?.ok_or_else(|| err("Connect Gram to Wi-Fi first."))
+}
+#[derive(Debug, PartialEq, Eq)]
+enum UpstreamAction { Ready, Wait, Changed, Expired }
+fn upstream_action(expected: Channel, observed: Option<Channel>, elapsed: Duration) -> UpstreamAction {
+    match observed {
+        Some(ch) if ch == expected => UpstreamAction::Ready,
+        Some(_) => UpstreamAction::Changed,
+        None if elapsed >= UPSTREAM_GRACE => UpstreamAction::Expired,
+        None => UpstreamAction::Wait,
+    }
 }
 fn variants(ch: Channel) -> Result<Vec<String>> {
     let mut v = Vec::new();
@@ -222,7 +250,7 @@ fn json(s: &str) -> String {
     }
     out.push('"'); out
 }
-fn report(c: &Config, shared: bool) -> Result<()> {
+fn report(c: &Config, shared: bool, sharing_active: bool) -> Result<()> {
     let info = run(&["iw","dev",AP,"info"])?;
     let line = info.lines().find(|l| l.trim_start().starts_with("channel ")).unwrap_or("").trim();
     let route = run(&["ip","-4","route","get","1.1.1.1","from",&c.client,"iif",AP]).unwrap_or_default();
@@ -230,7 +258,7 @@ fn report(c: &Config, shared: bool) -> Result<()> {
     let stations = run(&["iw","dev",AP,"station","dump"])?.lines().filter(|l| l.trim_start()=="authorized:\tyes" || l.split_whitespace().collect::<Vec<_>>() == ["authorized:","yes"]).count();
     let state = format!("{{\"mode\":{},\"ssid\":{},\"ip\":{},\"channel\":{},\"internet\":{},\"stations\":{stations}}}",
         json(if shared {"shared"} else {"direct"}),json(&c.ssid),json(&c.host),json(line),
-        json(if !shared {"off"} else if available {"route-available"} else {"paused"}));
+        json(if !shared {"off"} else if sharing_active && available {"route-available"} else {"paused"}));
     if fs::read_to_string(path("status.json")).ok().as_deref()!=Some(&state) {
         write(&path("status.tmp"),&state,0o644)?;
         fs::rename(path("status.tmp"),path("status.json"))?;
@@ -316,23 +344,51 @@ fn start(c: &Config, shared: bool) -> Result<()> {
         monitor(&["nft","monitor"],tx.clone())?,
         monitor(&["busctl","--system","monitor","org.freedesktop.login1"],tx)?,
     ];
-    report(c,shared)?;
+    let mut sharing_active = shared;
+    let mut lost_since: Option<Instant> = None;
+    report(c,shared,sharing_active)?;
     run(&["systemd-notify","--ready"])?;
     loop {
-        // Wait for kernel/network/session events. Slow watchdog catches lost events
-        // and unexpected child exits; it is not the previous two-second polling loop.
-        let _ = rx.recv_timeout(Duration::from_secs(30));
+        // Normally event-driven; recheck promptly only during an upstream roam.
+        let _ = rx.recv_timeout(if lost_since.is_some() { UPSTREAM_RECHECK } else { Duration::from_secs(30) });
         let deadline = Instant::now()+Duration::from_millis(250);
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             if rx.recv_timeout(left).is_err() { break; }
         }
         if ap.try_wait()?.is_some() || dhcp.try_wait()?.is_some() { return Err(err("AP or DHCP exited")); }
         for m in &mut monitors { if m.try_wait()?.is_some() { return Err(err("Network event monitor exited")); } }
-        guard_ok(shared, None)?;
+        guard_ok(sharing_active, None)?;
         check_routes(c)?;
-        if channel(c)? != ch { return Err(err("Upstream channel changed; restart display")); }
         if !local_session()? { return Ok(()); }
-        report(c,shared)?;
+        let observed = upstream_channel(c)?;
+        match upstream_action(ch, observed, lost_since.map(|t| t.elapsed()).unwrap_or_default()) {
+            UpstreamAction::Ready => {
+                if lost_since.take().is_some() {
+                    if shared {
+                        element("shared", AP)?;
+                        sharing_active = true;
+                        guard_ok(sharing_active, None)?;
+                    }
+                    eprintln!("Upstream Wi-Fi recovered on original channel; keeping AP");
+                }
+            }
+            UpstreamAction::Wait => {
+                if lost_since.is_none() {
+                    // Disable forwarded internet traffic while retaining local
+                    // streaming. Do not change the upstream profile or routes.
+                    if sharing_active {
+                        clear("shared")?;
+                        sharing_active = false;
+                        guard_ok(sharing_active, None)?;
+                    }
+                    lost_since = Some(Instant::now());
+                    eprintln!("Upstream Wi-Fi disconnected; retaining AP for up to {} seconds", UPSTREAM_GRACE.as_secs());
+                }
+            }
+            UpstreamAction::Changed => return Err(err("Upstream channel changed; restart display")),
+            UpstreamAction::Expired => return Err(err("Upstream Wi-Fi recovery timed out; restart display")),
+        }
+        report(c,shared,sharing_active)?;
     }
 }
 fn start_wifi(c: &Config) -> Result<()> {
@@ -399,6 +455,20 @@ mod tests {
         assert_eq!(cooldown_remaining(15_000, 10_000), Duration::ZERO);
         assert_eq!(cooldown_remaining(20_000, 10_000), Duration::ZERO);
         assert_eq!(cooldown_remaining(9_000, 10_000), Duration::from_secs(5));
+    }
+    #[test] fn upstream_link_status() {
+        assert!(link_connected("Connected to 00:11:22:33:44:55 (on wlan0)\n").unwrap());
+        assert!(!link_connected("Not connected.\n").unwrap());
+        assert!(link_connected("").is_err());
+    }
+    #[test] fn upstream_roam() {
+        let ch = parse_channel("channel 44 (5220 MHz), width: 80 MHz, center1: 5210 MHz").unwrap();
+        let changed = parse_channel("channel 44 (5220 MHz), width: 40 MHz, center1: 5230 MHz").unwrap();
+        assert_eq!(upstream_action(ch, None, Duration::ZERO), UpstreamAction::Wait);
+        assert_eq!(upstream_action(ch, None, Duration::from_secs(9)), UpstreamAction::Wait);
+        assert_eq!(upstream_action(ch, None, UPSTREAM_GRACE), UpstreamAction::Expired);
+        assert_eq!(upstream_action(ch, Some(ch), Duration::from_secs(5)), UpstreamAction::Ready);
+        assert_eq!(upstream_action(ch, Some(changed), Duration::ZERO), UpstreamAction::Changed);
     }
     #[test] fn routes() {
         let host = "10.42.0.1".parse().unwrap();

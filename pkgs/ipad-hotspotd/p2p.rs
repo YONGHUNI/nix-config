@@ -164,7 +164,13 @@ fn choose_frequency(upstream: Option<Channel>, allowed: &[u32]) -> Option<u32> {
     }
     PREFERRED.into_iter().find(|f| usable(*f))
 }
-fn select_frequency(c: &Config) -> Result<u32> {
+fn choose_channel(upstream: Option<Channel>, allowed: &[u32]) -> Option<Channel> {
+    let freq = choose_frequency(upstream, allowed)?;
+    let center = center_80(freq)?;
+    // The existing policy only selects the two supported 5 GHz 80 MHz blocks.
+    Some(Channel { number: (freq - 5000) / 5, freq, width: 80, center })
+}
+fn select_channel(c: &Config) -> Result<Channel> {
     let phy=fs::canonicalize(format!("/sys/class/net/{}/phy80211",c.wifi))?;
     let name=phy.file_name().and_then(|s| s.to_str()).ok_or_else(|| err("Missing Wi-Fi phy name"))?;
     if !name.strip_prefix("phy").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
@@ -172,11 +178,11 @@ fn select_frequency(c: &Config) -> Result<u32> {
     }
     let info=run(&["iw","phy",name,"info"])?;
     let upstream=upstream_channel(c)?;
-    let freq=choose_frequency(upstream,&allowed_80_frequencies(&info))
+    let selected=choose_channel(upstream,&allowed_80_frequencies(&info))
         .ok_or_else(|| err("No supported non-DFS 80 MHz GO channel; use another display backend"))?;
-    eprintln!("P2P GO startup selection: {freq} MHz (upstream primary: {})",
-        upstream.map(|ch| ch.freq.to_string()).unwrap_or_else(|| "disconnected".into()));
-    Ok(freq)
+    eprintln!("P2P GO startup selection: {} MHz (upstream primary: {})",
+        selected.freq, upstream.map(|ch| ch.freq.to_string()).unwrap_or_else(|| "disconnected".into()));
+    Ok(selected)
 }
 fn set_members(set: &str) -> Result<Vec<String>> {
     let output = run(&["nft","list","set","inet",TABLE,set])?;
@@ -300,9 +306,9 @@ pub(super) fn start(c: &Config, shared: bool) -> Result<()> {
     if !local_session()? { return Err(err("No local desktop session")); }
     routes(c,None)?;
     wait_ap_cooldown()?;
-    let frequency=select_frequency(c)?;
-    let center=center_80(frequency).ok_or_else(|| err("Unsupported GO channel block"))?;
-    let frequency_arg=frequency.to_string();
+    let selected=select_channel(c)?;
+    let frequency_arg=selected.freq.to_string();
+    let width_arg=selected.width.to_string();
     let service = owner()?;
     let parent = iface_path(&service,&c.wifi)?;
     let ssid_expected = configured_ssid(c)?;
@@ -323,7 +329,7 @@ pub(super) fn start(c: &Config, shared: bool) -> Result<()> {
     }
     run(&["busctl","--system","--timeout=5s","call",&service,&parent,DEVICE,
         "GroupAdd","a{sv}","5","persistent_group_object","o",&persistent,"frequency","i",&frequency_arg,
-        "ht40","b","true","vht","b","true","max_oper_chwidth","i","80"])?;
+        "ht40","b","true","vht","b","true","max_oper_chwidth","i",&width_arg])?;
     let deadline = Instant::now()+Duration::from_secs(15);
     let (iface,ssid,ch,group) = loop {
         let names = candidates()?;
@@ -338,7 +344,7 @@ pub(super) fn start(c: &Config, shared: bool) -> Result<()> {
     };
     let index = ifindex(&iface)?;
     write(&path(IDENTITY),&format!("{iface}\n{index}\n{group}\n"),0o600)?;
-    if ch.freq!=frequency || ch.width!=80 || ch.center!=center {
+    if ch != selected {
         return Err(err("GO did not start on requested 5 GHz 80 MHz channel"));
     }
     let secret = passphrase(&service,&group)?;
@@ -493,6 +499,21 @@ mod tests {
         assert_eq!(center_80(5200),Some(5210));
         assert_eq!(center_80(5785),Some(5775));
         assert_eq!(center_80(5825),None);
+    }
+    #[test] fn selected_channel_geometry() {
+        let all=[5180,5200,5220,5240,5745,5765,5785,5805];
+        assert_eq!(choose_channel(None,&all),Some(Channel {
+            number:44, freq:5220, width:80, center:5210
+        }));
+        assert_eq!(choose_channel(None,&all[4..]),Some(Channel {
+            number:149, freq:5745, width:80, center:5775
+        }));
+        let upstream=Channel { number:40, freq:5200, width:20, center:5200 };
+        assert_eq!(choose_channel(Some(upstream),&all),Some(Channel {
+            number:40, freq:5200, width:80, center:5210
+        }));
+        assert_eq!(choose_channel(None,&all[..3]),None);
+        assert_eq!(choose_channel(None,&[]),None);
     }
     #[test] fn regulatory_flags() {
         let info="* 5180.0 MHz [36] (22.0 dBm)\n* 5200.0 MHz [40] (disabled)\n* 5220.0 MHz [44] (22.0 dBm) (no IR)\n* 5240.0 MHz [48] (22.0 dBm) (no 80MHz)\n* 5260.0 MHz [52] (22.0 dBm) (radar detection)\n* 5745.0 MHz [149] (22.0 dBm)";

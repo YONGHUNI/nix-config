@@ -7,6 +7,7 @@ let
   resolution = cfg.resolution;
   scale = cfg.scale;
   wifiInterface = cfg.upstreamInterface;
+  p2pDirect = cfg.directBackend == "p2p";
   host = "${cfg.prefix}.1";
   client = "${cfg.prefix}.2";
   kscreenDoctor = "${pkgs.kdePackages.libkscreen}/bin/kscreen-doctor";
@@ -90,7 +91,8 @@ let
         fi
         echo "Sunshine service started. Open Moonlight to connect."
         if [[ "$mode" != wifi ]]; then
-          echo "Hotspot: ${cfg.ssid}; Moonlight host: ${host}"
+          hotspot_ssid="$(jq -er .ssid /run/ipad-hotspot/status.json)"
+          echo "Hotspot: $hotspot_ssid; Moonlight host: ${host}"
         fi
         print_network
       }
@@ -167,7 +169,7 @@ in
       if cfg.enable then
         builtins.replaceStrings
           [ ''RUN+="/run/current-system/systemd/bin/systemctl try-restart wpa_supplicant.service"'' ]
-          [ ''KERNEL!="ipad-ap", RUN+="/run/current-system/systemd/bin/systemctl try-restart wpa_supplicant.service"'' ]
+          [ (''KERNEL!="ipad-ap", '' + lib.optionalString p2pDirect ''KERNEL!="p2p-wlp0s20-*", '' + ''RUN+="/run/current-system/systemd/bin/systemctl try-restart wpa_supplicant.service"'') ]
           rules
       else rules;
   };
@@ -183,14 +185,32 @@ in
     upstreamInterface = lib.mkOption { type = lib.types.strMatching "[a-zA-Z0-9_.-]+"; default = "wlp0s20f3"; };
     ssid = lib.mkOption { type = lib.types.strMatching "[a-zA-Z0-9_-]{1,32}"; default = "Gram-Display"; };
     prefix = lib.mkOption { type = lib.types.strMatching "[0-9]{1,3}[.][0-9]{1,3}[.][0-9]{1,3}"; default = "10.42.0"; description = "First three octets of private /24 hotspot network."; };
+    directBackend = lib.mkOption {
+      type = lib.types.enum [ "hostapd" "p2p" ];
+      default = "hostapd";
+      description = "Experimental Gram-only Direct backend. P2P uses a temporary 5 GHz 80 MHz group; Shared remains hostapd.";
+    };
     defaultMode = lib.mkOption { type = lib.types.enum [ "wifi" "direct" "shared" ]; default = "shared"; };
   };
   config = lib.mkIf cfg.enable {
   # The AP is explicitly unmanaged; the upstream connection stays under NM.
-  networking.networkmanager.unmanaged = [ "interface-name:ipad-ap" ];
+  assertions = lib.optionals p2pDirect [
+    { assertion = wifiInterface == "wlp0s20f3"; message = "Experimental P2P Direct supports only the Gram wlp0s20f3 interface."; }
+    { assertion = !config.networking.nftables.enable; message = "Experimental P2P Direct requires the existing NixOS iptables firewall backend."; }
+    { assertion = config.networking.firewall.enable; message = "Experimental P2P Direct requires the NixOS firewall."; }
+  ];
+  networking.networkmanager.unmanaged = [ "interface-name:ipad-ap" ]
+    ++ lib.optionals p2pDirect [ "interface-name:p2p-wlp0s20-*" ];
 
 
   networking.firewall.interfaces."ipad-ap" = {
+    allowedTCPPorts = [ 47984 47989 48010 ];
+    allowedUDPPorts = [ 67 47998 47999 48000 48002 48010 ];
+  };
+
+  # iptables uses a trailing + for interface prefix matches. The nft guard
+  # below restricts these permits to the exact active GO and client address.
+  networking.firewall.interfaces."p2p-wlp0s20-+" = lib.mkIf p2pDirect {
     allowedTCPPorts = [ 47984 47989 48010 ];
     allowedUDPPorts = [ 67 47998 47999 48000 48002 48010 ];
   };
@@ -227,6 +247,7 @@ in
         delete table inet ipad_display
         table inet ipad_display {
           set shared { type ifname; }
+          set p2p_active { type ifname; }
           set legacy { type ifname; }
           set owned_forward { type ifname; }
           chain input {
@@ -236,6 +257,13 @@ in
             iifname "ipad-ap" ip saddr ${client} ip daddr ${host} udp dport { 47998, 47999, 48000, 48002, 48010 } counter accept
             iifname "ipad-ap" ip saddr ${client} ip daddr ${host} icmp type echo-request accept
             iifname "ipad-ap" counter drop
+            ${lib.optionalString p2pDirect ''
+              iifname @p2p_active meta nfproto ipv4 udp sport 68 udp dport 67 counter accept
+              iifname @p2p_active ip saddr ${client} ip daddr ${host} tcp dport { 47984, 47989, 48010 } counter accept
+              iifname @p2p_active ip saddr ${client} ip daddr ${host} udp dport { 47998, 47999, 48000, 48002, 48010 } counter accept
+              iifname @p2p_active ip saddr ${client} ip daddr ${host} icmp type { echo-request, echo-reply } accept
+              iifname "p2p-wlp0s20-*" counter drop
+            ''}
             # Sunshine streaming ports are closed unless explicit legacy mode is active.
             iifname "lo" accept
             iifname @legacy tcp dport { 47984, 47989, 48010 } accept
@@ -249,12 +277,23 @@ in
             oifname "lo" accept
             oifname "ipad-ap" ip saddr ${host} ip daddr ${client} tcp sport { 47984, 47989, 48010 } counter accept
             oifname "ipad-ap" ip saddr ${host} ip daddr ${client} udp sport { 47998, 47999, 48000, 48002, 48010 } counter accept
+            ${lib.optionalString p2pDirect ''
+              oifname @p2p_active ip saddr ${host} udp sport 67 udp dport 68 counter accept
+              oifname @p2p_active ip saddr ${host} ip daddr ${client} tcp sport { 47984, 47989, 48010 } counter accept
+              oifname @p2p_active ip saddr ${host} ip daddr ${client} udp sport { 47998, 47999, 48000, 48002, 48010 } counter accept
+              oifname @p2p_active ip saddr ${host} ip daddr ${client} icmp type { echo-request, echo-reply } accept
+              oifname "p2p-wlp0s20-*" counter drop
+            ''}
             oifname @legacy accept
             tcp sport { 47984, 47989, 48010 } counter drop
             udp sport { 47998, 47999, 48000, 48002, 48010 } counter drop
           }
           chain forward {
             type filter hook forward priority -10; policy accept;
+            ${lib.optionalString p2pDirect ''
+              iifname "p2p-wlp0s20-*" counter drop
+              oifname "p2p-wlp0s20-*" counter drop
+            ''}
             iifname "ipad-ap" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } counter drop
             iifname @shared oifname "${wifiInterface}" ip saddr ${client} ct state { new, established, related } counter accept
             iifname "${wifiInterface}" oifname @shared ip daddr ${client} ct state { established, related } counter accept
@@ -274,8 +313,10 @@ in
     name = "ipad-hotspot-${mode}";
     value = {
       description = "Gram iPad hotspot (${mode})";
-      after = [ "NetworkManager.service" "firewall.service" "ipad-hotspot-guard.service" "systemd-tmpfiles-setup.service" ];
-      requires = [ "NetworkManager.service" "firewall.service" "ipad-hotspot-guard.service" ];
+      after = [ "NetworkManager.service" "firewall.service" "ipad-hotspot-guard.service" "systemd-tmpfiles-setup.service" ]
+        ++ lib.optionals (p2pDirect && mode == "direct") [ "wpa_supplicant.service" ];
+      requires = [ "NetworkManager.service" "firewall.service" "ipad-hotspot-guard.service" ]
+        ++ lib.optionals (p2pDirect && mode == "direct") [ "wpa_supplicant.service" ];
       partOf = [ "ipad-hotspot-guard.service" ];
       path = with pkgs; [ iw iproute2 nftables hostapd dnsmasq systemd coreutils ];
       environment = {
@@ -289,8 +330,8 @@ in
       serviceConfig = {
         Type = "notify";
         NotifyAccess = "all";
-        ExecStart = "${hotspot}/bin/ipad-hotspotd ${mode}";
-        ExecStopPost = "${hotspot}/bin/ipad-hotspotd ${if mode == "wifi" then "wifi-cleanup" else "cleanup"}";
+        ExecStart = "${hotspot}/bin/ipad-hotspotd ${if p2pDirect && mode == "direct" then "p2p-direct" else mode}";
+        ExecStopPost = "${hotspot}/bin/ipad-hotspotd ${if mode == "wifi" then "wifi-cleanup" else if p2pDirect && mode == "direct" then "p2p-cleanup" else "cleanup"}";
         UMask = "0077";
         StateDirectory = "ipad-hotspot";
         StateDirectoryMode = "0700";

@@ -1,4 +1,4 @@
-//! Experimental Gram-only P2P-GO Direct backend. The upstream STA stays under NM.
+//! Experimental Gram-only P2P-GO backend. The upstream STA stays under NM.
 use super::*;
 
 const WPA: &str = "fi.w1.wpa_supplicant1";
@@ -146,12 +146,58 @@ fn set_members(set: &str) -> Result<Vec<String>> {
     }
     Ok(members)
 }
-fn guard(expected: Option<&str>) -> Result<()> {
-    guard_ok(false,None)?;
-    let active = set_members(ACTIVE)?;
-    if !set_members("shared")?.is_empty() || !set_members("owned_forward")?.is_empty() ||
-        active.iter().map(String::as_str).collect::<Vec<_>>() != expected.into_iter().collect::<Vec<_>>() {
-        return Err(err("P2P Direct firewall state changed"));
+fn exact_members(set: &str, expected: Option<&str>) -> Result<bool> {
+    Ok(set_members(set)?.iter().map(String::as_str).collect::<Vec<_>>() ==
+        expected.into_iter().collect::<Vec<_>>())
+}
+fn guard(c: &Config, expected: Option<&str>, sharing: bool) -> Result<()> {
+    guard_ok(false,None)?; // No hostapd or legacy authorization may be present.
+    if !exact_members(ACTIVE,expected)? ||
+        !exact_members("shared",if sharing { expected } else { None })? ||
+        !exact_members("owned_forward",if path("wifi-forward").exists() { Some(&c.wifi) } else { None })? {
+        return Err(err("P2P firewall state changed"));
+    }
+    Ok(())
+}
+fn forwarding_enabled(iface: &str) -> Result<bool> {
+    Ok(fs::read_to_string(sysctl(iface,"forwarding"))?.trim()=="1")
+}
+fn prepare_forwarding(c: &Config, iface: &str) -> Result<()> {
+    // Restrict forwarding into the physical STA before enabling its sysctl.
+    // Never enable global IP forwarding, or change VPN routes or DNS.
+    if !forwarding_enabled(&c.wifi)? {
+        element("owned_forward",&c.wifi)?;
+        mark("wifi-forward")?;
+        set_forward(&c.wifi,"1\n")?;
+    }
+    set_forward(iface,"1\n")?;
+    Ok(())
+}
+fn route_uses_wifi(route: &str, wifi: &str) -> bool {
+    let words: Vec<_> = route.split_whitespace().collect();
+    words.windows(2).any(|w| w==["dev",wifi]) &&
+        !words.iter().any(|w| ["unreachable","blackhole","prohibit","local","broadcast","multicast"].contains(w))
+}
+fn sharing_ready(c: &Config, iface: &str) -> bool {
+    if !matches!(upstream_channel(c),Ok(Some(_))) ||
+        !forwarding_enabled(&c.wifi).unwrap_or(false) ||
+        !forwarding_enabled(iface).unwrap_or(false) {
+        return false;
+    }
+    // Test forwarded route lookups, not a host-originated route. A full-tunnel
+    // VPN must never become the egress interface for the display client.
+    ["1.1.1.1","1.0.0.1"].iter().all(|dst| {
+        run(&["ip","-4","route","get",dst,"from",&c.client,"iif",iface])
+            .is_ok_and(|route| route_uses_wifi(&route,&c.wifi))
+    })
+}
+fn update_sharing(c: &Config, iface: &str, shared: bool, active: &mut bool) -> Result<()> {
+    let ready=shared && sharing_ready(c,iface);
+    if ready!=*active {
+        if ready { element("shared",iface)?; } else { clear("shared")?; }
+        *active=ready;
+        guard(c,Some(iface),*active)?;
+        eprintln!("P2P internet sharing {}",if ready {"route available"} else {"paused"});
     }
     Ok(())
 }
@@ -164,26 +210,27 @@ fn routes(c: &Config, iface: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
-fn report_direct(c: &Config, iface: &str, ssid: &str, ch: Channel) -> Result<()> {
+fn report(c: &Config, iface: &str, ssid: &str, ch: Channel, shared: bool, sharing: bool) -> Result<()> {
     let stations = run(&["iw","dev",iface,"station","dump"])?.lines()
         .filter(|l| l.split_whitespace().collect::<Vec<_>>() == ["authorized:","yes"]).count();
     if stations > 1 { return Err(err("More than one authorized P2P station")); }
     let channel = format!("channel {} ({} MHz), width: {} MHz, center1: {} MHz",ch.number,ch.freq,ch.width,ch.center);
-    let status = format!("{{\"mode\":\"direct\",\"backend\":\"p2p\",\"ssid\":{},\"ip\":{},\"channel\":{},\"internet\":\"off\",\"stations\":{stations}}}",
-        json(ssid),json(&c.host),json(&channel));
+    let status = format!("{{\"mode\":{},\"backend\":\"p2p\",\"ssid\":{},\"ip\":{},\"channel\":{},\"internet\":{},\"stations\":{stations}}}",
+        json(if shared {"shared"} else {"direct"}),json(ssid),json(&c.host),json(&channel),
+        json(if !shared {"off"} else if sharing {"route-available"} else {"paused"}));
     if fs::read_to_string(path("status.json")).ok().as_deref()!=Some(&status) {
         write(&path("status.tmp"),&status,0o644)?;
         fs::rename(path("status.tmp"),path("status.json"))?;
     }
     Ok(())
 }
-pub(super) fn start(c: &Config) -> Result<()> {
+pub(super) fn start(c: &Config, shared: bool) -> Result<()> {
     if c.wifi != "wlp0s20f3" { return Err(err("P2P prototype supports only the Gram Wi-Fi interface")); }
     if path("owned").exists() || path(OWNER).exists() || path("owned-legacy").exists() ||
         ap_exists() || !candidates()?.is_empty() {
         return Err(err("Existing hotspot or P2P interface; stop it before starting P2P Direct"));
     }
-    guard(None)?;
+    guard(c,None,false)?;
     if !local_session()? { return Err(err("No local desktop session")); }
     routes(c,None)?;
     wait_ap_cooldown()?;
@@ -234,23 +281,29 @@ pub(super) fn start(c: &Config) -> Result<()> {
     run(&["ip","addr","add",&format!("{}/24",c.host),"dev",&iface])?;
     let range = format!("--dhcp-range={},{},255.255.255.0,12h",c.client,c.client);
     let bind = format!("--interface={iface}");
+    let router = if shared {format!("--dhcp-option=option:router,{}",c.host)} else {"--dhcp-option=option:router".into()};
+    let dns = if shared {"--dhcp-option=option:dns-server,1.1.1.1,1.0.0.1"} else {"--dhcp-option=option:dns-server"};
     let mut dhcp = spawn(&["dnsmasq","--conf-file=/dev/null","--keep-in-foreground","--port=0",
-        &bind,"--except-interface=lo","--bind-interfaces",&range,"--dhcp-option=option:router",
-        "--dhcp-option=option:dns-server","--leasefile-ro","--log-dhcp"])?;
+        &bind,"--except-interface=lo","--bind-interfaces",&range,&router,
+        dns,"--leasefile-ro","--log-dhcp"])?;
     thread::sleep(Duration::from_millis(500));
     if dhcp.try_wait()?.is_some() { return Err(err("P2P DHCP failed to start")); }
     element(ACTIVE,&iface)?;
-    guard(Some(&iface))?;
+    if shared { prepare_forwarding(c,&iface)?; }
+    let mut sharing_active=false;
+    guard(c,Some(&iface),false)?;
+    update_sharing(c,&iface,shared,&mut sharing_active)?;
     write(&path("qr.txt"),&format!("WIFI:T:WPA;S:{ssid};P:{secret};;"),0o640)?;
     run(&["chgrp","wheel",path("qr.txt").to_str().unwrap()])?;
-    report_direct(c,&iface,&ssid,ch)?;
-    eprintln!("P2P Direct GO ready on {iface}: 5 GHz 80 MHz");
+    report(c,&iface,&ssid,ch,shared,sharing_active)?;
+    eprintln!("P2P {} GO ready on {iface}: 5 GHz 80 MHz",if shared {"Shared"} else {"Direct"});
     run(&["systemd-notify","--ready"])?;
     loop {
-        // Deliberately independent of upstream link state. No sharing is enabled.
+        // Local display lifetime is independent of the upstream. Poll route
+        // and sharing state without reconfiguring the upstream connection.
         thread::sleep(Duration::from_secs(2));
         if dhcp.try_wait()?.is_some() { return Err(err("P2P DHCP exited")); }
-        guard(Some(&iface))?;
+        guard(c,Some(&iface),sharing_active)?;
         if !local_session()? { return Ok(()); }
         if ifindex(&iface)?!=index || group_path(&service,&iface)?!=group {
             return Err(err("P2P group identity changed"));
@@ -258,13 +311,15 @@ pub(super) fn start(c: &Config) -> Result<()> {
         let (actual_ssid,actual_ch)=go_info(&iface)?;
         if actual_ssid!=ssid || actual_ch!=ch { return Err(err("P2P GO configuration changed")); }
         routes(c,Some(&iface))?;
-        report_direct(c,&iface,&ssid,ch)?;
+        update_sharing(c,&iface,shared,&mut sharing_active)?;
+        report(c,&iface,&ssid,ch,shared,sharing_active)?;
     }
 }
 pub(super) fn cleanup(c: &Config) -> Result<()> {
     // Only act on a group requested by this backend. Keep all access denied
     // even if wpa_supplicant or cleanup fails. Retain markers on errors.
     if !path(OWNER).exists() { return Ok(()); }
+    let share_closed = clear("shared").is_ok();
     let closed = clear(ACTIVE).is_ok();
     if !closed { eprintln!("Unable to close P2P access set; attempting immediate owned GO teardown"); }
     remove("status.json"); remove("qr.txt"); remove("status.tmp");
@@ -307,6 +362,15 @@ pub(super) fn cleanup(c: &Config) -> Result<()> {
     }
     if !candidates()?.is_empty() { return Err(err("P2P interface cleanup incomplete; inspect manually")); }
     if !closed { clear(ACTIVE)?; }
+    if !share_closed { clear("shared")?; }
+    if path("wifi-forward").exists() {
+        if fs::read_to_string("/proc/sys/net/ipv4/ip_forward")?.trim()=="0" &&
+            sysctl(&c.wifi,"forwarding").exists() {
+            set_forward(&c.wifi,"0\n")?;
+        }
+        clear("owned_forward")?;
+        remove("wifi-forward");
+    }
     // Remove only our registry object, not other P2P applications' groups.
     // A changed unique D-Bus owner means our old registry no longer exists.
     if owner().ok().as_deref()==Some(service.as_str()) {
@@ -343,6 +407,13 @@ mod tests {
         assert!(!valid_iface("p2p-wlp0s20-"));
         assert!(!valid_iface("p2p-wlp0s20-foo"));
         assert!(!valid_iface("wlp0s20f3"));
+    }
+    #[test] fn forwarded_route() {
+        assert!(route_uses_wifi("1.1.1.1 from 10.42.0.2 via 192.168.1.1 dev wlp0s20f3","wlp0s20f3"));
+        assert!(!route_uses_wifi("1.1.1.1 from 10.42.0.2 dev homewg","wlp0s20f3"));
+        assert!(!route_uses_wifi("local 1.1.1.1 dev wlp0s20f3","wlp0s20f3"));
+        assert!(!route_uses_wifi("unreachable 1.1.1.1 dev wlp0s20f3","wlp0s20f3"));
+        assert!(!route_uses_wifi("1.1.1.1 dev wlp0s20f30","wlp0s20f3"));
     }
     #[test] fn credentials() {
         assert!(valid_secret("0123456789abcdef01234567"));

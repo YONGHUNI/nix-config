@@ -134,6 +134,50 @@ fn go_info(iface: &str) -> Result<(String, Channel)> {
     }
     Ok((ssid.to_owned(),parse_channel(&info)?))
 }
+// Deliberately limit this prototype to non-DFS 80 MHz blocks.
+const BLOCKS_80: [[u32;4];2] = [[5180,5200,5220,5240],[5745,5765,5785,5805]];
+const PREFERRED: [u32;2] = [5220,5745];
+
+fn allowed_80_frequencies(info: &str) -> Vec<u32> {
+    info.lines().filter_map(|line| {
+        let mut words=line.split_whitespace();
+        if words.next()!=Some("*") { return None; }
+        let freq=words.next()?;
+        if words.next()!=Some("MHz") || !words.next()?.starts_with('[') { return None; }
+        let freq=freq.strip_suffix(".0").unwrap_or(freq).parse::<u32>().ok()?;
+        let flags=line.to_ascii_lowercase();
+        if ["disabled","no ir","no-ir","passive scan","passive-scan","radar detection",
+            "no 80mhz","no 80 mhz","no-80mhz"].iter().any(|flag| flags.contains(flag)) {
+            return None;
+        }
+        Some(freq)
+    }).collect()
+}
+fn center_80(freq: u32) -> Option<u32> {
+    BLOCKS_80.iter().find(|block| block.contains(&freq)).map(|b| b[0]+30)
+}
+fn choose_frequency(upstream: Option<Channel>, allowed: &[u32]) -> Option<u32> {
+    let usable=|freq| BLOCKS_80.iter().any(|block|
+        block.contains(&freq) && block.iter().all(|f| allowed.contains(f)));
+    if let Some(ch)=upstream {
+        if usable(ch.freq) { return Some(ch.freq); }
+    }
+    PREFERRED.into_iter().find(|f| usable(*f))
+}
+fn select_frequency(c: &Config) -> Result<u32> {
+    let phy=fs::canonicalize(format!("/sys/class/net/{}/phy80211",c.wifi))?;
+    let name=phy.file_name().and_then(|s| s.to_str()).ok_or_else(|| err("Missing Wi-Fi phy name"))?;
+    if !name.strip_prefix("phy").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(err("Unexpected Wi-Fi phy name"));
+    }
+    let info=run(&["iw","phy",name,"info"])?;
+    let upstream=upstream_channel(c)?;
+    let freq=choose_frequency(upstream,&allowed_80_frequencies(&info))
+        .ok_or_else(|| err("No supported non-DFS 80 MHz GO channel; use another display backend"))?;
+    eprintln!("P2P GO startup selection: {freq} MHz (upstream primary: {})",
+        upstream.map(|ch| ch.freq.to_string()).unwrap_or_else(|| "disconnected".into()));
+    Ok(freq)
+}
 fn set_members(set: &str) -> Result<Vec<String>> {
     let output = run(&["nft","list","set","inet",TABLE,set])?;
     let Some((_,tail)) = output.split_once("elements =") else { return Ok(vec![]) };
@@ -256,6 +300,9 @@ pub(super) fn start(c: &Config, shared: bool) -> Result<()> {
     if !local_session()? { return Err(err("No local desktop session")); }
     routes(c,None)?;
     wait_ap_cooldown()?;
+    let frequency=select_frequency(c)?;
+    let center=center_80(frequency).ok_or_else(|| err("Unsupported GO channel block"))?;
+    let frequency_arg=frequency.to_string();
     let service = owner()?;
     let parent = iface_path(&service,&c.wifi)?;
     let ssid_expected = configured_ssid(c)?;
@@ -275,7 +322,7 @@ pub(super) fn start(c: &Config, shared: bool) -> Result<()> {
         return Err(err("Persistent group registry changed during startup"));
     }
     run(&["busctl","--system","--timeout=5s","call",&service,&parent,DEVICE,
-        "GroupAdd","a{sv}","5","persistent_group_object","o",&persistent,"frequency","i","5220",
+        "GroupAdd","a{sv}","5","persistent_group_object","o",&persistent,"frequency","i",&frequency_arg,
         "ht40","b","true","vht","b","true","max_oper_chwidth","i","80"])?;
     let deadline = Instant::now()+Duration::from_secs(15);
     let (iface,ssid,ch,group) = loop {
@@ -291,7 +338,7 @@ pub(super) fn start(c: &Config, shared: bool) -> Result<()> {
     };
     let index = ifindex(&iface)?;
     write(&path(IDENTITY),&format!("{iface}\n{index}\n{group}\n"),0o600)?;
-    if ch.freq!=5220 || ch.width!=80 || ch.center!=5210 {
+    if ch.freq!=frequency || ch.width!=80 || ch.center!=center {
         return Err(err("GO did not start on requested 5 GHz 80 MHz channel"));
     }
     let secret = passphrase(&service,&group)?;
@@ -318,7 +365,7 @@ pub(super) fn start(c: &Config, shared: bool) -> Result<()> {
     write(&path("qr.txt"),&format!("WIFI:T:WPA;S:{ssid};P:{secret};;"),0o640)?;
     run(&["chgrp","wheel",path("qr.txt").to_str().unwrap()])?;
     report(c,&iface,&ssid,ch,shared,sharing_active)?;
-    eprintln!("P2P {} GO ready on {iface}: 5 GHz 80 MHz",if shared {"Shared"} else {"Direct"});
+    eprintln!("P2P {} GO ready on {iface}: 5 GHz 80 MHz, channel {}",if shared {"Shared"} else {"Direct"},ch.number);
     run(&["systemd-notify","--ready"])?;
     loop {
         // Local display lifetime is independent of the upstream. Poll route
@@ -429,6 +476,27 @@ mod tests {
         assert!(!valid_iface("p2p-wlp0s20-"));
         assert!(!valid_iface("p2p-wlp0s20-foo"));
         assert!(!valid_iface("wlp0s20f3"));
+    }
+    #[test] fn startup_channel_policy() {
+        let all=[5180,5200,5220,5240,5745,5765,5785,5805];
+        let upstream=|freq| Some(Channel {number:0,freq,width:80,center:0});
+        assert_eq!(choose_frequency(None,&all),Some(5220));
+        assert_eq!(choose_frequency(upstream(2432),&all),Some(5220));
+        assert_eq!(choose_frequency(upstream(5200),&all),Some(5200));
+        assert_eq!(choose_frequency(upstream(5785),&all),Some(5785));
+        assert_eq!(choose_frequency(upstream(5660),&all),Some(5220));
+        assert_eq!(choose_frequency(upstream(5825),&all),Some(5220));
+        assert_eq!(choose_frequency(upstream(5220),&all[4..]),Some(5745));
+        assert_eq!(choose_frequency(upstream(5785),&all[..4]),Some(5220));
+        assert_eq!(choose_frequency(None,&[5180,5200,5220]),None);
+        assert_eq!(choose_frequency(None,&[]),None);
+        assert_eq!(center_80(5200),Some(5210));
+        assert_eq!(center_80(5785),Some(5775));
+        assert_eq!(center_80(5825),None);
+    }
+    #[test] fn regulatory_flags() {
+        let info="* 5180.0 MHz [36] (22.0 dBm)\n* 5200.0 MHz [40] (disabled)\n* 5220.0 MHz [44] (22.0 dBm) (no IR)\n* 5240.0 MHz [48] (22.0 dBm) (no 80MHz)\n* 5260.0 MHz [52] (22.0 dBm) (radar detection)\n* 5745.0 MHz [149] (22.0 dBm)";
+        assert_eq!(allowed_80_frequencies(info),vec![5180,5745]);
     }
     #[test] fn restore_only_owned_forwarding() {
         for shared in [false,true] {

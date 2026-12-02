@@ -3,6 +3,8 @@ use std::{env, fs, io::{self, BufRead, BufReader, Read, Write}, net::Ipv4Addr,
     os::unix::fs::{OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf},
     process::{Child, Command, Stdio}, sync::mpsc, thread, time::{Duration, Instant}};
 
+mod p2p;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const AP: &str = "ipad-ap";
 const RUN: &str = "/run/ipad-hotspot";
@@ -421,11 +423,13 @@ fn main() {
         let c = Config::read()?;
         match env::args().nth(1).as_deref() {
             Some("direct") => start(&c,false),
+            Some("p2p-direct") => p2p::start(&c),
+            Some("p2p-cleanup") => p2p::cleanup(&c),
             Some("shared") => start(&c,true),
             Some("cleanup") => cleanup(&c),
             Some("wifi") => start_wifi(&c),
             Some("wifi-cleanup") => cleanup_wifi(),
-            _ => Err(err("Usage: ipad-hotspotd wifi|direct|shared|cleanup|wifi-cleanup"))
+            _ => Err(err("Usage: ipad-hotspotd wifi|direct|shared|cleanup|wifi-cleanup|p2p-direct|p2p-cleanup"))
         }
     })();
     if let Err(e) = result { eprintln!("ipad-hotspotd: {e}"); std::process::exit(1); }

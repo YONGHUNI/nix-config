@@ -323,6 +323,16 @@ fn restrict_test_candidates(mut channels: Vec<Channel>, tier: Option<&str>) -> R
     if channels.is_empty() { return Err(err("No regulatory-eligible candidate for requested test tier")); }
     Ok(channels)
 }
+// Exercise actual owned GO teardown and the normal retry loop without
+// changing radio regulations or injecting failures into wpa_supplicant.
+fn test_reject_80(value: Option<&str>, tier: Option<&str>) -> Result<bool> {
+    match value {
+        None => Ok(false),
+        Some("1") if tier.is_none() => Ok(true),
+        Some("1") => Err(err("Cannot combine GO rejection test with test tier restriction")),
+        Some(_) => Err(err("Invalid IPAD_P2P_TEST_REJECT_80")),
+    }
+}
 fn group_width_flags(width: u32) -> Result<(&'static str, &'static str)> {
     match width {
         80 => Ok(("true","true")),
@@ -566,7 +576,20 @@ pub(super) fn start(c: &Config, shared: bool) -> Result<()> {
         Err(env::VarError::NotPresent) => None,
         Err(e) => return Err(e.into()),
     };
+    let reject_value = match env::var("IPAD_P2P_TEST_REJECT_80") {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let reject_80 = test_reject_80(reject_value.as_deref(),test_tier.as_deref())?;
     let allowed = restrict_test_candidates(select_channels(c)?,test_tier.as_deref())?;
+    if reject_80 {
+        if !allowed.iter().any(|ch| ch.width == 80) ||
+            !allowed.iter().any(|ch| ch.width == 40 && ch.freq >= 5000) {
+            return Err(err("GO rejection test requires eligible 80 and 40 MHz candidates"));
+        }
+        eprintln!("P2P GO test: reject verified 80 MHz groups before network activation");
+    }
     if let Some(tier) = &test_tier {
         eprintln!("P2P GO test restriction: {tier}, {} eligible candidates",allowed.len());
     }
@@ -592,7 +615,14 @@ pub(super) fn start(c: &Config, shared: bool) -> Result<()> {
         }
         eprintln!("P2P GO startup selection: {} MHz, width {} MHz (attempt {}/{})",
             selected.freq,selected.width,i+1,plan.len());
-        match try_start_group(c,&service,&parent,selected,&ssid_expected,&secret_expected)? {
+        let go = try_start_group(c,&service,&parent,selected,&ssid_expected,&secret_expected)?;
+        // Only reject a successfully created, ownership-verified GO.
+        // The same cleanup path handles a real geometry mismatch.
+        let go = if reject_80 && selected.width == 80 && go.is_some() {
+            eprintln!("P2P GO test: simulated rejection of verified {} MHz / 80 MHz GO",selected.freq);
+            None
+        } else { go };
+        match go {
             Some(go) => { started = Some(go); break; }
             None => {
                 // No DHCP or forwarding has started. Reuse the ownership-
@@ -605,6 +635,7 @@ pub(super) fn start(c: &Config, shared: bool) -> Result<()> {
                     return Err(err("P2P retry cleanup incomplete; refusing next candidate"));
                 }
                 guard(c,None,false)?;
+                eprintln!("P2P GO retry cleanup verified: no remaining interface or persistent group");
             }
         }
     }
@@ -912,6 +943,14 @@ mod tests {
         assert!(restrict_test_candidates(vec![a],Some("5g40")).is_err());
         assert!(restrict_test_candidates(all.clone(),Some("")).is_err());
         assert!(restrict_test_candidates(all,Some("unknown")).is_err());
+    }
+    #[test] fn reject_80_test_option() {
+        assert!(!test_reject_80(None,None).unwrap());
+        assert!(!test_reject_80(None,Some("5g40")).unwrap());
+        assert!(test_reject_80(Some("1"),None).unwrap());
+        assert!(test_reject_80(Some("1"),Some("5g80")).is_err());
+        assert!(test_reject_80(Some("0"),None).is_err());
+        assert!(test_reject_80(Some(""),None).is_err());
     }
     #[test] fn restore_only_owned_forwarding() {
         for shared in [false,true] {

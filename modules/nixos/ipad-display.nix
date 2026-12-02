@@ -54,7 +54,17 @@ let
     ];
     text = ''
       network_info() {
-        ssid="$(LC_ALL=C nmcli -t -e no -f IN-USE,SSID device wifi list ifname ${wifiInterface} --rescan no 2>/dev/null | awk 'substr($0,1,2)=="*:" {print substr($0,3); exit}' || true)"
+        local active
+        active="$(LC_ALL=C nmcli -t -e no -f IN-USE,CHAN,FREQ,SSID device wifi list ifname ${wifiInterface} --rescan no 2>/dev/null | awk 'substr($0,1,2)=="*:" {print substr($0,3); exit}' || true)"
+        wifi_channel=""
+        wifi_frequency=""
+        ssid=""
+        if [[ "$active" == *:*:* ]]; then
+          wifi_channel="''${active%%:*}"
+          active="''${active#*:}"
+          wifi_frequency="''${active%%:*}"
+          ssid="''${active#*:}"
+        fi
         ipv4="$(ip -4 -o addr show dev ${wifiInterface} scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}' || true)"
       }
 
@@ -131,13 +141,14 @@ let
           network_info
           state_info
           jq -n --arg ssid "$ssid" --arg ipv4 "$ipv4" \
+            --arg upstream_channel "$wifi_channel" --arg upstream_frequency "$wifi_frequency" \
             --arg server "$server" --arg monitor "$monitor" \
             --argjson hotspot "$(cat /run/ipad-hotspot/status.json 2>/dev/null || echo null)" \
             --arg wifi "$(systemctl show -p ActiveState --value ipad-hotspot-wifi.service)" \
             --arg direct "$(systemctl show -p ActiveState --value ipad-hotspot-direct.service)" \
             --arg shared "$(systemctl show -p ActiveState --value ipad-hotspot-shared.service)" \
             --arg requested "$(cat "$XDG_RUNTIME_DIR/ipad-display-mode" 2>/dev/null || echo wifi)" \
-            '{ssid:$ssid,ipv4:$ipv4,sunshine:$server,monitor:$monitor,hotspot:$hotspot,wifi:$wifi,direct:$direct,shared:$shared,requested:$requested}'
+            '{ssid:$ssid,ipv4:$ipv4,upstream_channel:$upstream_channel,upstream_frequency:$upstream_frequency,sunshine:$server,monitor:$monitor,hotspot:$hotspot,wifi:$wifi,direct:$direct,shared:$shared,requested:$requested}'
           ;;
         qr)
           test -r /run/ipad-hotspot/qr.txt

@@ -8,6 +8,7 @@ const PREFIX: &str = "p2p-wlp0s20-";
 const ACTIVE: &str = "p2p_active";
 const OWNER: &str = "p2p-owner";
 const IDENTITY: &str = "p2p-identity";
+const PERSISTENT: &str = "p2p-persistent";
 
 fn quoted(output: &str, kind: &str) -> Result<String> {
     let prefix = format!("{kind} \"");
@@ -32,6 +33,79 @@ fn group_path(service: &str, iface: &str) -> Result<String> {
         &obj,DEVICE,"Group"])?, "o")?;
     if group == "/" { return Err(err("P2P group not ready")); }
     Ok(group)
+}
+fn configured_ssid(c: &Config) -> Result<String> {
+    let ssid = format!("DIRECT-GD-{}", c.ssid);
+    if ssid.len()>32 { return Err(err("P2P SSID exceeds 32 bytes")); }
+    Ok(ssid)
+}
+fn valid_secret(secret: &str) -> bool {
+    secret.len()==24 && secret.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn persistent_password() -> Result<String> {
+    let file = Path::new(STATE).join("p2p-password");
+    if !file.exists() {
+        let mut bytes = [0u8;12];
+        fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let secret: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let temporary = Path::new(STATE).join("p2p-password.tmp");
+        write(&temporary,&secret,0o600)?;
+        fs::File::open(&temporary)?.sync_all()?;
+        fs::rename(temporary,&file)?;
+        fs::File::open(STATE)?.sync_all()?;
+    }
+    let secret = fs::read_to_string(&file)?;
+    if !valid_secret(&secret) { return Err(err("Invalid stored P2P password; inspect root-only state")); }
+    fs::set_permissions(&file,fs::Permissions::from_mode(0o600))?;
+    Ok(secret)
+}
+fn device_address(reply: &str) -> Result<String> {
+    let words: Vec<_> = reply.split_whitespace().collect();
+    if words.len()!=8 || words[..2]!=["ay","6"] { return Err(err("Unexpected P2P device address")); }
+    let octets: Vec<String> = words[2..].iter().map(|v| v.parse::<u8>().map(|n| format!("{n:02x}")))
+        .collect::<std::result::Result<_,_>>()?;
+    Ok(octets.join(":"))
+}
+fn persistent_groups(service: &str, parent: &str) -> Result<Vec<String>> {
+    let output = run(&["busctl","--system","--timeout=5s","get-property",service,parent,DEVICE,"PersistentGroups"])?;
+    let mut words=output.split_whitespace();
+    if words.next()!=Some("ao") { return Err(err("Unexpected persistent group list")); }
+    let count: usize=words.next().ok_or_else(|| err("Missing group count"))?.parse()?;
+    let prefix=format!("{parent}/PersistentGroups/");
+    let groups: Vec<String> = words.map(|w| {
+        let p=w.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or_else(|| err("Invalid group path"))?;
+        if !p.strip_prefix(&prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            return Err(err("Unexpected group object path"));
+        }
+        Ok(p.to_owned())
+    }).collect::<Result<_>>()?;
+    if groups.len()!=count { return Err(err("Incomplete persistent group list")); }
+    Ok(groups)
+}
+fn register(service: &str, parent: &str, ssid: &str, secret: &str) -> Result<String> {
+    let address = device_address(&run(&["busctl","--system","--timeout=5s","get-property",
+        service,parent,DEVICE,"DeviceAddress"])?)?;
+    let helper=env::current_exe()?.with_file_name("p2p-register");
+    let mut child=Command::new(helper).args([service,parent,ssid,&address])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut stdin=child.stdin.take().ok_or_else(|| err("P2P registration pipe unavailable"))?;
+    let sent=stdin.write_all(secret.as_bytes());
+    drop(stdin);
+    let output=child.wait_with_output()?;
+    sent?;
+    if !output.status.success() { return Err(err("Persistent P2P registration failed")); }
+    let group=String::from_utf8(output.stdout)?.trim().to_owned();
+    let prefix=format!("{parent}/PersistentGroups/");
+    if !group.strip_prefix(&prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(err("Unexpected registered group path"));
+    }
+    Ok(group)
+}
+fn passphrase(service: &str, group: &str) -> Result<String> {
+    // Do not propagate a D-Bus error payload that could contain credentials.
+    let reply = run(&["busctl","--system","--timeout=5s","get-property",service,
+        group,"fi.w1.wpa_supplicant1.Group","Passphrase"]).map_err(|_| err("Cannot verify P2P passphrase"))?;
+    quoted(&reply,"s")
 }
 fn valid_iface(iface: &str) -> bool {
     iface.strip_prefix(PREFIX).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -115,12 +189,24 @@ pub(super) fn start(c: &Config) -> Result<()> {
     wait_ap_cooldown()?;
     let service = owner()?;
     let parent = iface_path(&service,&c.wifi)?;
+    let ssid_expected = configured_ssid(c)?;
+    let secret_expected = persistent_password()?;
+    // This prototype refuses to modify existing persistent groups, even if
+    // they resemble ours. Restore from disk only into an empty registry.
+    if !persistent_groups(&service,&parent)?.is_empty() {
+        return Err(err("Existing persistent P2P groups; inspect before starting Direct"));
+    }
     // Record ownership intent before the asynchronous request. Cleanup uses the
     // same D-Bus owner and the unique new interface; never delete a foreign GO.
     write(&path(OWNER),&service,0o600)?;
     mark("owned")?;
+    let persistent = register(&service,&parent,&ssid_expected,&secret_expected)?;
+    write(&path(PERSISTENT),&persistent,0o600)?;
+    if persistent_groups(&service,&parent)? != vec![persistent.clone()] {
+        return Err(err("Persistent group registry changed during startup"));
+    }
     run(&["busctl","--system","--timeout=5s","call",&service,&parent,DEVICE,
-        "GroupAdd","a{sv}","5","persistent","b","false","frequency","i","5220",
+        "GroupAdd","a{sv}","5","persistent_group_object","o",&persistent,"frequency","i","5220",
         "ht40","b","true","vht","b","true","max_oper_chwidth","i","80"])?;
     let deadline = Instant::now()+Duration::from_secs(15);
     let (iface,ssid,ch,group) = loop {
@@ -139,10 +225,9 @@ pub(super) fn start(c: &Config) -> Result<()> {
     if ch.freq!=5220 || ch.width!=80 || ch.center!=5210 {
         return Err(err("GO did not start on requested 5 GHz 80 MHz channel"));
     }
-    let secret = quoted(&run(&["busctl","--system","--timeout=5s","get-property",&service,
-        &group,"fi.w1.wpa_supplicant1.Group","Passphrase"])?, "s")?;
-    if !(8..=63).contains(&secret.len()) || !secret.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(err("Unsupported generated P2P passphrase"));
+    let secret = passphrase(&service,&group)?;
+    if ssid!=ssid_expected || secret!=secret_expected {
+        return Err(err("P2P GO credentials do not match persistent configuration"));
     }
     fs::write(format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6"),"1\n")?;
     set_forward(&iface,"0\n")?;
@@ -199,7 +284,11 @@ pub(super) fn cleanup(c: &Config) -> Result<()> {
             return Err(err("D-Bus owner changed; access closed, inspect P2P group manually"));
         }
         let group = group_path(&service,iface)?;
-        go_info(iface)?;
+        let (ssid,_) = go_info(iface)?;
+        if recorded.is_none() && (ssid!=configured_ssid(c)? ||
+            passphrase(&service,&group)?!=persistent_password()?) {
+            return Err(err("Unverified P2P group; refusing to disconnect"));
+        }
         if let Some(saved)=recorded {
             if saved!=format!("{iface}\n{}\n{group}\n",ifindex(iface)?) {
                 return Err(err("P2P group identity changed; access closed"));
@@ -218,6 +307,29 @@ pub(super) fn cleanup(c: &Config) -> Result<()> {
     }
     if !candidates()?.is_empty() { return Err(err("P2P interface cleanup incomplete; inspect manually")); }
     if !closed { clear(ACTIVE)?; }
+    // Remove only our registry object, not other P2P applications' groups.
+    // A changed unique D-Bus owner means our old registry no longer exists.
+    if owner().ok().as_deref()==Some(service.as_str()) {
+        let parent=iface_path(&service,&c.wifi)?;
+        let groups=persistent_groups(&service,&parent)?;
+        match fs::read_to_string(path(PERSISTENT)) {
+            Ok(saved) => {
+                if groups.contains(&saved) {
+                    run(&["busctl","--system","--timeout=5s","call",&service,&parent,DEVICE,
+                        "RemovePersistentGroup","o",&saved])?;
+                    if persistent_groups(&service,&parent)?.contains(&saved) {
+                        return Err(err("Persistent group cleanup incomplete"));
+                    }
+                }
+            }
+            Err(e) if e.kind()==io::ErrorKind::NotFound && groups.is_empty() => (),
+            Err(e) if e.kind()==io::ErrorKind::NotFound => {
+                return Err(err("Unrecorded persistent group; inspect manually"));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    remove(PERSISTENT);
     write(&path("last-ap-stop-ms"),&boot_millis()?.to_string(),0o600)?;
     remove(IDENTITY); remove("owned"); remove(OWNER);
     Ok(())
@@ -231,6 +343,14 @@ mod tests {
         assert!(!valid_iface("p2p-wlp0s20-"));
         assert!(!valid_iface("p2p-wlp0s20-foo"));
         assert!(!valid_iface("wlp0s20f3"));
+    }
+    #[test] fn credentials() {
+        assert!(valid_secret("0123456789abcdef01234567"));
+        assert!(!valid_secret("0123456789abcdef0123456"));
+        assert!(!valid_secret("0123456789abcdef0123456G"));
+        assert_eq!(device_address("ay 6 148 230 247 228 144 253").unwrap(),"94:e6:f7:e4:90:fd");
+        assert!(device_address("ay 6 1 2 3 4 5 256").is_err());
+        assert!(device_address("ay 5 1 2 3 4 5").is_err());
     }
     #[test] fn dbus_scalar() {
         assert_eq!(quoted("s \":1.42\"\n","s").unwrap(),":1.42");

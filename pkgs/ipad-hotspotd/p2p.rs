@@ -134,7 +134,7 @@ fn go_info(iface: &str) -> Result<(String, Channel)> {
     }
     Ok((ssid.to_owned(),parse_channel(&info)?))
 }
-// Deliberately limit this prototype to non-DFS 80 MHz blocks.
+// Deliberately limit wide 5 GHz candidates to these non-DFS blocks.
 const BLOCKS_80: [[u32;4];2] = [[5180,5200,5220,5240],[5745,5765,5785,5805]];
 const PREFERRED: [u32;2] = [5220,5745];
 
@@ -222,7 +222,7 @@ fn choose_channel(upstream: Option<Channel>, allowed: &[u32]) -> Option<Channel>
     // The existing policy only selects the two supported 5 GHz 80 MHz blocks.
     Some(Channel { number: (freq - 5000) / 5, freq, width: 80, center })
 }
-// Generate candidates without changing the 80 MHz-only startup policy yet.
+// Generate candidates in descending width and band preference.
 // Keep DFS excluded and restrict 5 GHz to the established non-DFS blocks
 // plus channel 165 at 20 MHz. Exclude 2.4 GHz channel 14.
 fn channel_candidates(upstream: Option<Channel>, caps: &[ChannelCapabilities]) -> Vec<Channel> {
@@ -289,7 +289,34 @@ fn channel_candidates(upstream: Option<Channel>, caps: &[ChannelCapabilities]) -
     }
     candidates
 }
-fn select_channel(c: &Config) -> Result<Channel> {
+const GO_RETRY_BUDGET: Duration = Duration::from_secs(90);
+
+// At most two attempts in each tier. Prefer a different center frequency
+// for the second attempt, rather than exhausting every primary in one block.
+fn attempt_plan(candidates: &[Channel]) -> Vec<Channel> {
+    let mut plan = Vec::new();
+    for (five_ghz, width) in [(true,80),(true,40),(true,20),(false,20)] {
+        let tier: Vec<_> = candidates.iter().copied()
+            .filter(|ch| (ch.freq >= 5000) == five_ghz && ch.width == width).collect();
+        if let Some(first) = tier.first().copied() {
+            plan.push(first);
+            if let Some(second) = tier.iter().skip(1).find(|ch| ch.center != first.center)
+                .or_else(|| tier.get(1)) {
+                plan.push(*second);
+            }
+        }
+    }
+    plan
+}
+fn group_width_flags(width: u32) -> Result<(&'static str, &'static str)> {
+    match width {
+        80 => Ok(("true","true")),
+        40 => Ok(("true","false")),
+        20 => Ok(("false","false")),
+        _ => Err(err("Unsupported GO width")),
+    }
+}
+fn select_channels(c: &Config) -> Result<Vec<Channel>> {
     let phy=fs::canonicalize(format!("/sys/class/net/{}/phy80211",c.wifi))?;
     let name=phy.file_name().and_then(|s| s.to_str()).ok_or_else(|| err("Missing Wi-Fi phy name"))?;
     if !name.strip_prefix("phy").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
@@ -304,12 +331,10 @@ fn select_channel(c: &Config) -> Result<Channel> {
         candidates.iter().filter(|ch| ch.width == 40).count(),
         candidates.iter().filter(|ch| ch.freq >= 5000 && ch.width == 20).count(),
         candidates.iter().filter(|ch| ch.freq < 2500).count());
-    // Phase 5.3 only generates candidates. Narrower GO startup is not enabled.
-    let selected = candidates.first().copied().filter(|ch| ch.width == 80)
-        .ok_or_else(|| err("No supported non-DFS 80 MHz GO channel; use another display backend"))?;
-    eprintln!("P2P GO startup selection: {} MHz (upstream primary: {})",
-        selected.freq, upstream.map(|ch| ch.freq.to_string()).unwrap_or_else(|| "disconnected".into()));
-    Ok(selected)
+    if candidates.is_empty() {
+        return Err(err("No supported non-DFS GO channel; use another display backend"));
+    }
+    Ok(candidates)
 }
 fn set_members(set: &str) -> Result<Vec<String>> {
     let output = run(&["nft","list","set","inet",TABLE,set])?;
@@ -423,6 +448,94 @@ fn report(c: &Config, iface: &str, ssid: &str, ch: Channel, shared: bool, sharin
     }
     Ok(())
 }
+// Only retry explicit rejection, confirmed cancellation, or a fully verified
+// GO with the wrong geometry. Ambiguous ownership and other failures abort.
+type StartedGo = (String, String, Channel, String, u32, String);
+
+fn explicit_group_rejection(message: &str) -> bool {
+    message.contains("Failed to reinvoke a persistent group") ||
+        message.contains("Invalid arguments") || message.contains("InvalidArgs")
+}
+fn cancel_pending(service: &str, parent: &str, persistent: &str) -> Result<bool> {
+    if owner()?.as_str() != service ||
+        persistent_groups(service,parent)? != vec![persistent.to_owned()] ||
+        candidates()?.len() > 1 {
+        return Err(err("P2P ownership changed; refusing retry"));
+    }
+    Ok(run(&["busctl","--system","--timeout=5s","call",service,parent,DEVICE,"Cancel"]).is_ok())
+}
+
+fn try_start_group(c: &Config, service: &str, parent: &str, selected: Channel,
+    ssid_expected: &str, secret_expected: &str) -> Result<Option<StartedGo>> {
+    if owner()?.as_str() != service || !persistent_groups(service,parent)?.is_empty() ||
+        !candidates()?.is_empty() || ap_exists() || path("owned").exists() ||
+        path(OWNER).exists() || path(PERSISTENT).exists() || path(IDENTITY).exists() ||
+        path("owned-legacy").exists() || path("wifi-forward").exists() {
+        return Err(err("P2P startup ownership precondition failed"));
+    }
+    guard(c,None,false)?;
+    if !local_session()? { return Err(err("No local desktop session")); }
+    routes(c,None)?;
+    let frequency_arg = selected.freq.to_string();
+    let width_arg = selected.width.to_string();
+    let (ht40,vht) = group_width_flags(selected.width)?;
+    // Record ownership intent before the asynchronous request.
+    write(&path(OWNER),service,0o600)?;
+    mark("owned")?;
+    let persistent = register(service,parent,ssid_expected,secret_expected)?;
+    write(&path(PERSISTENT),&persistent,0o600)?;
+    if persistent_groups(service,parent)? != vec![persistent.clone()] {
+        return Err(err("Persistent group registry changed during startup"));
+    }
+    if let Err(e) = run(&["busctl","--system","--timeout=5s","call",service,parent,DEVICE,
+        "GroupAdd","a{sv}","5","persistent_group_object","o",&persistent,"frequency","i",&frequency_arg,
+        "ht40","b",ht40,"vht","b",vht,"max_oper_chwidth","i",&width_arg]) {
+        let rejected = explicit_group_rejection(&e.to_string());
+        let cancelled = cancel_pending(service,parent,&persistent)?;
+        // Cancel reports failure if no formation is pending. A synchronous
+        // explicit rejection is retryable only when no interface appeared.
+        if !cancelled && !(rejected && candidates()?.is_empty()) {
+            return Err(err("GroupAdd failed with unconfirmed cancellation; refusing retry"));
+        }
+        eprintln!("P2P GO request rejected or cancelled");
+        return Ok(None);
+    }
+    let deadline = Instant::now()+Duration::from_secs(15);
+    let (iface,ssid,ch,group) = loop {
+        let names = candidates()?;
+        if names.len()>1 { return Err(err("Ambiguous P2P group ownership")); }
+        if let Some(name) = names.first() {
+            if let (Ok((ssid,ch)),Ok(group)) = (go_info(name),group_path(service,name)) {
+                break (name.clone(),ssid,ch,group);
+            }
+        }
+        if Instant::now()>=deadline {
+            if !cancel_pending(service,parent,&persistent)? {
+                return Err(err("P2P GO startup timed out; cancellation unconfirmed"));
+            }
+            eprintln!("P2P GO startup timed out and was cancelled");
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(250));
+    };
+    if owner()?.as_str() != service ||
+        persistent_groups(service,parent)? != vec![persistent.clone()] {
+        return Err(err("P2P registry changed during GO startup"));
+    }
+    let index = ifindex(&iface)?;
+    let secret = passphrase(service,&group)?;
+    if ssid!=ssid_expected || secret!=secret_expected {
+        return Err(err("P2P GO credentials do not match persistent configuration"));
+    }
+    // Never record an interface as ours until its credentials are verified.
+    write(&path(IDENTITY),&format!("{iface}\n{index}\n{group}\n"),0o600)?;
+    if ch != selected {
+        eprintln!("P2P GO geometry mismatch: requested {:?}, observed {:?}",selected,ch);
+        return Ok(None);
+    }
+    Ok(Some((iface,ssid,ch,group,index,secret)))
+}
+
 pub(super) fn start(c: &Config, shared: bool) -> Result<()> {
     if c.wifi != "wlp0s20f3" { return Err(err("P2P prototype supports only the Gram Wi-Fi interface")); }
     if path("owned").exists() || path(OWNER).exists() || path("owned-legacy").exists() ||
@@ -433,51 +546,46 @@ pub(super) fn start(c: &Config, shared: bool) -> Result<()> {
     if !local_session()? { return Err(err("No local desktop session")); }
     routes(c,None)?;
     wait_ap_cooldown()?;
-    let selected=select_channel(c)?;
-    let frequency_arg=selected.freq.to_string();
-    let width_arg=selected.width.to_string();
+    let plan = attempt_plan(&select_channels(c)?);
     let service = owner()?;
     let parent = iface_path(&service,&c.wifi)?;
     let ssid_expected = configured_ssid(c)?;
     let secret_expected = persistent_password()?;
-    // This prototype refuses to modify existing persistent groups, even if
-    // they resemble ours. Restore from disk only into an empty registry.
-    if !persistent_groups(&service,&parent)?.is_empty() {
-        return Err(err("Existing persistent P2P groups; inspect before starting Direct"));
-    }
-    // Record ownership intent before the asynchronous request. Cleanup uses the
-    // same D-Bus owner and the unique new interface; never delete a foreign GO.
-    write(&path(OWNER),&service,0o600)?;
-    mark("owned")?;
-    let persistent = register(&service,&parent,&ssid_expected,&secret_expected)?;
-    write(&path(PERSISTENT),&persistent,0o600)?;
-    if persistent_groups(&service,&parent)? != vec![persistent.clone()] {
-        return Err(err("Persistent group registry changed during startup"));
-    }
-    run(&["busctl","--system","--timeout=5s","call",&service,&parent,DEVICE,
-        "GroupAdd","a{sv}","5","persistent_group_object","o",&persistent,"frequency","i",&frequency_arg,
-        "ht40","b","true","vht","b","true","max_oper_chwidth","i",&width_arg])?;
-    let deadline = Instant::now()+Duration::from_secs(15);
-    let (iface,ssid,ch,group) = loop {
-        let names = candidates()?;
-        if names.len()>1 { return Err(err("Ambiguous P2P group ownership")); }
-        if let Some(name) = names.first() {
-            if let (Ok((ssid,ch)),Ok(group)) = (go_info(name),group_path(&service,name)) {
-                break (name.clone(),ssid,ch,group);
+    let deadline = Instant::now()+GO_RETRY_BUDGET;
+    let mut started = None;
+    for (i,selected) in plan.iter().copied().enumerate() {
+        if i != 0 {
+            wait_ap_cooldown()?;
+            if Instant::now() >= deadline {
+                eprintln!("P2P GO retry time budget exhausted");
+                break;
+            }
+            // Recheck the current driver regulatory state before every retry.
+            if !select_channels(c)?.contains(&selected) {
+                eprintln!("Skipping GO candidate no longer available: {} MHz / {} MHz",selected.freq,selected.width);
+                continue;
             }
         }
-        if Instant::now()>=deadline { return Err(err("P2P GO startup timed out")); }
-        thread::sleep(Duration::from_millis(250));
-    };
-    let index = ifindex(&iface)?;
-    write(&path(IDENTITY),&format!("{iface}\n{index}\n{group}\n"),0o600)?;
-    if ch != selected {
-        return Err(err("GO did not start on requested 5 GHz 80 MHz channel"));
+        eprintln!("P2P GO startup selection: {} MHz, width {} MHz (attempt {}/{})",
+            selected.freq,selected.width,i+1,plan.len());
+        match try_start_group(c,&service,&parent,selected,&ssid_expected,&secret_expected)? {
+            Some(go) => { started = Some(go); break; }
+            None => {
+                // No DHCP or forwarding has started. Reuse the ownership-
+                // checked cleanup path and fail closed if any state remains.
+                cleanup(c)?;
+                if owner()?.as_str()!=service ||
+                    !persistent_groups(&service,&parent)?.is_empty() ||
+                    !candidates()?.is_empty() || path(OWNER).exists() ||
+                    path("owned").exists() || path(PERSISTENT).exists() || path(IDENTITY).exists() {
+                    return Err(err("P2P retry cleanup incomplete; refusing next candidate"));
+                }
+                guard(c,None,false)?;
+            }
+        }
     }
-    let secret = passphrase(&service,&group)?;
-    if ssid!=ssid_expected || secret!=secret_expected {
-        return Err(err("P2P GO credentials do not match persistent configuration"));
-    }
+    let (iface,ssid,ch,group,index,secret) = started
+        .ok_or_else(|| err("P2P GO candidate attempts exhausted; use another display backend"))?;
     fs::write(format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6"),"1\n")?;
     set_forward(&iface,"0\n")?;
     run(&["ip","addr","add",&format!("{}/24",c.host),"dev",&iface])?;
@@ -498,7 +606,8 @@ pub(super) fn start(c: &Config, shared: bool) -> Result<()> {
     write(&path("qr.txt"),&format!("WIFI:T:WPA;S:{ssid};P:{secret};;"),0o640)?;
     run(&["chgrp","wheel",path("qr.txt").to_str().unwrap()])?;
     report(c,&iface,&ssid,ch,shared,sharing_active)?;
-    eprintln!("P2P {} GO ready on {iface}: 5 GHz 80 MHz, channel {}",if shared {"Shared"} else {"Direct"},ch.number);
+    eprintln!("P2P {} GO ready on {iface}: {} GHz {} MHz, channel {}",
+        if shared {"Shared"} else {"Direct"},if ch.freq>=5000 {"5"} else {"2.4"},ch.width,ch.number);
     run(&["systemd-notify","--ready"])?;
     loop {
         // Local display lifetime is independent of the upstream. Poll route
@@ -742,6 +851,29 @@ mod tests {
         let only24 = channel_candidates(None, &caps[5..]);
         assert_eq!(only24, vec![Channel {number:6,freq:2437,width:20,center:2437}]);
         assert!(channel_candidates(None, &[]).is_empty());
+    }
+    #[test] fn retry_plan_and_width_flags() {
+        let make = |freq: u32, width: u32, center: u32| Channel {
+            number: if freq>=5000 {(freq-5000)/5} else {(freq-2412)/5+1},
+            freq,width,center
+        };
+        let a=make(5220,80,5210);
+        let b=make(5180,80,5210);
+        let c=make(5745,80,5775);
+        let d=make(5220,40,5230);
+        let e=make(5220,20,5220);
+        let f=make(2437,20,2437);
+        let g=make(2412,20,2412);
+        assert_eq!(attempt_plan(&[a,b,c,d,e,f,g]),vec![a,c,d,e,f,g]);
+        assert_eq!(attempt_plan(&[a,b,d,e,f]),vec![a,b,d,e,f]);
+        assert_eq!(attempt_plan(&[d,e,f]),vec![d,e,f]);
+        assert!(attempt_plan(&[]).is_empty());
+        assert_eq!(group_width_flags(80).unwrap(),("true","true"));
+        assert_eq!(group_width_flags(40).unwrap(),("true","false"));
+        assert_eq!(group_width_flags(20).unwrap(),("false","false"));
+        assert!(group_width_flags(160).is_err());
+        assert!(explicit_group_rejection("Call failed: Failed to reinvoke a persistent group"));
+        assert!(!explicit_group_rejection("Connection timed out"));
     }
     #[test] fn restore_only_owned_forwarding() {
         for shared in [false,true] {

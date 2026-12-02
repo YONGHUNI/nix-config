@@ -22,8 +22,9 @@
     ssid = "Gram-Display";
     prefix = "10.42.0";
     defaultMode = "shared";
-    # Experimental Direct-only P2P backend; Shared retains the tested hostapd path.
+    # Test both P2P modes; set either backend to hostapd for the legacy path.
     directBackend = "p2p";
+    sharedBackend = "p2p";
   };
 
   nixpkgs.overlays = [

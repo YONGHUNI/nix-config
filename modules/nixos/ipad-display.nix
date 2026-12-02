@@ -188,7 +188,7 @@ in
     directBackend = lib.mkOption {
       type = lib.types.enum [ "hostapd" "p2p" ];
       default = "hostapd";
-      description = "Experimental Gram-only Direct backend. P2P uses a temporary 5 GHz 80 MHz group; Shared remains hostapd.";
+      description = "Experimental Gram-only Direct backend. P2P restores a fixed-credential 5 GHz 80 MHz group; Shared remains hostapd.";
     };
     defaultMode = lib.mkOption { type = lib.types.enum [ "wifi" "direct" "shared" ]; default = "shared"; };
   };
@@ -196,6 +196,7 @@ in
   # The AP is explicitly unmanaged; the upstream connection stays under NM.
   assertions = lib.optionals p2pDirect [
     { assertion = wifiInterface == "wlp0s20f3"; message = "Experimental P2P Direct supports only the Gram wlp0s20f3 interface."; }
+    { assertion = builtins.stringLength cfg.ssid <= 22; message = "P2P SSID must fit the DIRECT-GD- prefix and 32-byte limit."; }
     { assertion = !config.networking.nftables.enable; message = "Experimental P2P Direct requires the existing NixOS iptables firewall backend."; }
     { assertion = config.networking.firewall.enable; message = "Experimental P2P Direct requires the NixOS firewall."; }
   ];
@@ -333,6 +334,7 @@ in
         ExecStart = "${hotspot}/bin/ipad-hotspotd ${if p2pDirect && mode == "direct" then "p2p-direct" else mode}";
         ExecStopPost = "${hotspot}/bin/ipad-hotspotd ${if mode == "wifi" then "wifi-cleanup" else if p2pDirect && mode == "direct" then "p2p-cleanup" else "cleanup"}";
         UMask = "0077";
+        LimitCORE = 0;
         StateDirectory = "ipad-hotspot";
         StateDirectoryMode = "0700";
         # Bounded retries at each channel width plus the restart cooldown.

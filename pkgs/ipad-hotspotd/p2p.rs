@@ -308,6 +308,21 @@ fn attempt_plan(candidates: &[Channel]) -> Vec<Channel> {
     }
     plan
 }
+// Root-controlled service test restriction. Never adds a candidate or
+// changes the regulatory domain; the normal policy is unchanged when unset.
+fn restrict_test_candidates(mut channels: Vec<Channel>, tier: Option<&str>) -> Result<Vec<Channel>> {
+    let Some(tier) = tier else { return Ok(channels) };
+    let (five_ghz, width) = match tier {
+        "5g80" => (true,80),
+        "5g40" => (true,40),
+        "5g20" => (true,20),
+        "2g20" => (false,20),
+        _ => return Err(err("Invalid IPAD_P2P_TEST_TIER")),
+    };
+    channels.retain(|ch| (ch.freq >= 5000) == five_ghz && ch.width == width);
+    if channels.is_empty() { return Err(err("No regulatory-eligible candidate for requested test tier")); }
+    Ok(channels)
+}
 fn group_width_flags(width: u32) -> Result<(&'static str, &'static str)> {
     match width {
         80 => Ok(("true","true")),
@@ -546,7 +561,16 @@ pub(super) fn start(c: &Config, shared: bool) -> Result<()> {
     if !local_session()? { return Err(err("No local desktop session")); }
     routes(c,None)?;
     wait_ap_cooldown()?;
-    let plan = attempt_plan(&select_channels(c)?);
+    let test_tier = match env::var("IPAD_P2P_TEST_TIER") {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let allowed = restrict_test_candidates(select_channels(c)?,test_tier.as_deref())?;
+    if let Some(tier) = &test_tier {
+        eprintln!("P2P GO test restriction: {tier}, {} eligible candidates",allowed.len());
+    }
+    let plan = attempt_plan(&allowed);
     let service = owner()?;
     let parent = iface_path(&service,&c.wifi)?;
     let ssid_expected = configured_ssid(c)?;
@@ -874,6 +898,20 @@ mod tests {
         assert!(group_width_flags(160).is_err());
         assert!(explicit_group_rejection("Call failed: Failed to reinvoke a persistent group"));
         assert!(!explicit_group_rejection("Connection timed out"));
+    }
+    #[test] fn test_tier_restriction() {
+        let a=Channel {number:44,freq:5220,width:80,center:5210};
+        let b=Channel {number:44,freq:5220,width:40,center:5230};
+        let c=Channel {number:44,freq:5220,width:20,center:5220};
+        let d=Channel {number:6,freq:2437,width:20,center:2437};
+        let all=vec![a,b,c,d];
+        assert_eq!(restrict_test_candidates(all.clone(),None).unwrap(),all);
+        for (tier,expected) in [("5g80",a),("5g40",b),("5g20",c),("2g20",d)] {
+            assert_eq!(restrict_test_candidates(all.clone(),Some(tier)).unwrap(),vec![expected]);
+        }
+        assert!(restrict_test_candidates(vec![a],Some("5g40")).is_err());
+        assert!(restrict_test_candidates(all.clone(),Some("")).is_err());
+        assert!(restrict_test_candidates(all,Some("unknown")).is_err());
     }
     #[test] fn restore_only_owned_forwarding() {
         for shared in [false,true] {

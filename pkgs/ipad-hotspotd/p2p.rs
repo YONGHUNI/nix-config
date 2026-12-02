@@ -178,9 +178,8 @@ fn route_uses_wifi(route: &str, wifi: &str) -> bool {
     words.windows(2).any(|w| w==["dev",wifi]) &&
         !words.iter().any(|w| ["unreachable","blackhole","prohibit","local","broadcast","multicast"].contains(w))
 }
-fn sharing_ready(c: &Config, iface: &str) -> bool {
+fn upstream_ready(c: &Config, iface: &str) -> bool {
     if !matches!(upstream_channel(c),Ok(Some(_))) ||
-        !forwarding_enabled(&c.wifi).unwrap_or(false) ||
         !forwarding_enabled(iface).unwrap_or(false) {
         return false;
     }
@@ -191,13 +190,36 @@ fn sharing_ready(c: &Config, iface: &str) -> bool {
             .is_ok_and(|route| route_uses_wifi(&route,&c.wifi))
     })
 }
+fn should_restore_forwarding(shared: bool, upstream: bool, owned: bool, forwarding: bool) -> bool {
+    shared && upstream && owned && !forwarding
+}
 fn update_sharing(c: &Config, iface: &str, shared: bool, active: &mut bool) -> Result<()> {
-    let ready=shared && sharing_ready(c,iface);
-    if ready!=*active {
-        if ready { element("shared",iface)?; } else { clear("shared")?; }
-        *active=ready;
-        guard(c,Some(iface),*active)?;
-        eprintln!("P2P internet sharing {}",if ready {"route available"} else {"paused"});
+    let upstream=shared && upstream_ready(c,iface);
+    let forwarding=shared && forwarding_enabled(&c.wifi).unwrap_or(false);
+    // Close the forwarding permission before attempting to repair a sysctl.
+    if *active && !(upstream && forwarding) {
+        clear("shared")?;
+        *active=false;
+        guard(c,Some(iface),false)?;
+        eprintln!("P2P internet sharing paused");
+    }
+    if should_restore_forwarding(shared,upstream,path("wifi-forward").exists(),forwarding) {
+        // NetworkManager may reset STA forwarding on reconnect. Only restore
+        // a setting that this service originally enabled and still owns.
+        guard(c,Some(iface),false)?;
+        if let Err(e)=set_forward(&c.wifi,"1\n") {
+            eprintln!("Unable to restore owned STA forwarding; sharing remains paused: {e}");
+            return Ok(());
+        }
+        eprintln!("Restored owned STA IPv4 forwarding");
+    }
+    if !*active && shared && upstream_ready(c,iface) &&
+        forwarding_enabled(&c.wifi).unwrap_or(false) {
+        guard(c,Some(iface),false)?;
+        element("shared",iface)?;
+        *active=true;
+        guard(c,Some(iface),true)?;
+        eprintln!("P2P internet sharing route available");
     }
     Ok(())
 }
@@ -407,6 +429,18 @@ mod tests {
         assert!(!valid_iface("p2p-wlp0s20-"));
         assert!(!valid_iface("p2p-wlp0s20-foo"));
         assert!(!valid_iface("wlp0s20f3"));
+    }
+    #[test] fn restore_only_owned_forwarding() {
+        for shared in [false,true] {
+            for upstream in [false,true] {
+                for owned in [false,true] {
+                    for forwarding in [false,true] {
+                        assert_eq!(should_restore_forwarding(shared,upstream,owned,forwarding),
+                            (shared,upstream,owned,forwarding)==(true,true,true,false));
+                    }
+                }
+            }
+        }
     }
     #[test] fn forwarded_route() {
         assert!(route_uses_wifi("1.1.1.1 from 10.42.0.2 via 192.168.1.1 dev wlp0s20f3","wlp0s20f3"));

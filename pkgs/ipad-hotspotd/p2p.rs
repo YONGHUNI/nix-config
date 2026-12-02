@@ -180,7 +180,8 @@ pub(super) fn cleanup(c: &Config) -> Result<()> {
     // Only act on a group requested by this backend. Keep all access denied
     // even if wpa_supplicant or cleanup fails. Retain markers on errors.
     if !path(OWNER).exists() { return Ok(()); }
-    clear(ACTIVE)?;
+    let closed = clear(ACTIVE).is_ok();
+    if !closed { eprintln!("Unable to close P2P access set; attempting immediate owned GO teardown"); }
     remove("status.json"); remove("qr.txt"); remove("status.tmp");
     let service = fs::read_to_string(path(OWNER))?;
     if !service.starts_with(':') { return Err(err("Invalid recorded D-Bus owner")); }
@@ -205,13 +206,18 @@ pub(super) fn cleanup(c: &Config) -> Result<()> {
             }
         }
         let obj=iface_path(&service,iface)?;
-        run(&["busctl","--system","--timeout=5s","call",&service,&obj,DEVICE,"Disconnect"])?;
+        if let Err(e) = run(&["busctl","--system","--timeout=5s","call",&service,&obj,DEVICE,"Disconnect"]) {
+            // If D-Bus teardown fails, take only the verified owned interface down.
+            let _ = run(&["ip","link","set",iface,"down"]);
+            return Err(e);
+        }
         for _ in 0..20 {
             if candidates()?.is_empty() { break; }
             thread::sleep(Duration::from_millis(250));
         }
     }
-    if !candidates()?.is_empty() { return Err(err("P2P interface cleanup incomplete; access closed")); }
+    if !candidates()?.is_empty() { return Err(err("P2P interface cleanup incomplete; inspect manually")); }
+    if !closed { clear(ACTIVE)?; }
     write(&path("last-ap-stop-ms"),&boot_millis()?.to_string(),0o600)?;
     remove(IDENTITY); remove("owned"); remove(OWNER);
     Ok(())

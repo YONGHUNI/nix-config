@@ -82,11 +82,17 @@ int main(int argc, char **argv)
     }
     auto *apLabel = menu->addAction("Hotspot: off");
     auto *details = menu->addMenu("Connection details");
-    auto *ssidLabel = details->addAction("Upstream Wi-Fi");
-    auto *ipLabel = details->addAction("Upstream IP");
-    auto *channelLabel = details->addAction("Channel: unavailable");
-    ssidLabel->setEnabled(false);
-    ipLabel->setEnabled(false);
+    auto *upstreamMenu = details->addMenu("Upstream Wi-Fi (STA)");
+    auto *ssidLabel = upstreamMenu->addAction("SSID: unavailable");
+    auto *ipLabel = upstreamMenu->addAction("IPv4: unavailable");
+    auto *upstreamChannelLabel = upstreamMenu->addAction("Radio: unavailable");
+    auto *hotspotMenu = details->addMenu("iPad Hotspot");
+    auto *hotspotSsidLabel = hotspotMenu->addAction("SSID: unavailable");
+    auto *hotspotIpLabel = hotspotMenu->addAction("Host IPv4: unavailable");
+    auto *channelLabel = hotspotMenu->addAction("Radio: unavailable");
+    auto *clientLabel = hotspotMenu->addAction("Connected clients: 0");
+    for (auto *action : {ssidLabel, ipLabel, upstreamChannelLabel, hotspotSsidLabel, hotspotIpLabel, clientLabel})
+        action->setEnabled(false);
     auto *internetLabel = menu->addAction("Internet sharing: off");
     for (auto *action : {apLabel, channelLabel, internetLabel})
         action->setEnabled(false);
@@ -96,7 +102,7 @@ int main(int argc, char **argv)
     tray.setContextMenu(menu);
 
     QProcess poll, command;
-    QString ssid, ip, server, monitor, apIp, apSsid, apChannel, apInternet, wifi, direct, shared, requested;
+    QString ssid, ip, upstreamChannel, upstreamFrequency, server, monitor, apIp, apSsid, apChannel, apInternet, apBackend, wifi, direct, shared, requested;
     int stations = 0;
     QProcess qrProcess;
     bool busy = false, valid = false;
@@ -123,16 +129,34 @@ int main(int argc, char **argv)
         state->setText(status);
         // Ampersands are menu mnemonics; preserve literal SSID text.
         QString menuNetwork = network;
-        ssidLabel->setText("Wi-Fi: " + menuNetwork.replace("&", "&&"));
+        ssidLabel->setText("SSID: " + menuNetwork.replace("&", "&&"));
         ipLabel->setText("IPv4: " + address);
+        bool freqOk = false;
+        const int freqMHz = upstreamFrequency.simplified().section(' ', 0, 0).toInt(&freqOk);
+        const QString band = !freqOk ? QString() :
+                             freqMHz >= 2400 && freqMHz < 2500 ? QString("2.4 GHz") :
+                             freqMHz >= 4900 && freqMHz < 5925 ? QString("5 GHz") :
+                             freqMHz >= 5925 && freqMHz < 7125 ? QString("6 GHz") : QString();
+        QString radio = "Radio: unavailable";
+        if (valid && !ssid.isEmpty() && freqOk) {
+            radio = (band.isEmpty() ? QString() : band + " · ") +
+                    (upstreamChannel.isEmpty() ? QString() : "channel " + upstreamChannel + " · ") +
+                    QString::number(freqMHz) + " MHz";
+        }
+        upstreamChannelLabel->setText(radio);
         toggle->setText(displayRunning || apRunning || legacyRunning || partial ? "Stop iPad display" : "Start iPad display");
         toggle->setEnabled(valid && !busy && !transition);
         apLabel->setText(apRunning ? apSsid + " · " + apIp : "Moonlight host: " + address);
         apLabel->setVisible(apRunning || (running && requested == "wifi"));
-        channelLabel->setVisible(apRunning);
+        hotspotMenu->menuAction()->setVisible(apRunning);
+        hotspotMenu->setTitle(apBackend == "p2p" ? "iPad Hotspot (P2P)" : "iPad Hotspot (AP)");
+        QString menuHotspot = apSsid;
+        hotspotSsidLabel->setText("SSID: " + menuHotspot.replace("&", "&&"));
+        hotspotIpLabel->setText("Host IPv4: " + apIp);
+        clientLabel->setText("Connected clients: " + QString::number(stations));
         internetLabel->setVisible(apRunning);
         qr->setVisible(apRunning);
-        channelLabel->setText(apChannel.isEmpty() ? "Channel: unavailable" : apChannel);
+        channelLabel->setText(apChannel.isEmpty() ? "Radio: unavailable" : "Radio: " + apChannel);
         internetLabel->setText("Internet sharing: " + (apInternet == "route-available" ? QString("Enabled (route available)") : apInternet == "paused" ? QString("Paused by routing") : QString("Off")));
         qr->setEnabled(valid && !busy && !apIp.isEmpty() && qrProcess.state() == QProcess::NotRunning);
         modeMenu->setEnabled(valid && !busy && !displayRunning && !apRunning && !legacyRunning && !partial && !transition);
@@ -151,10 +175,13 @@ int main(int argc, char **argv)
             const auto object = data.object();
             ssid = object.value("ssid").toString();
             ip = object.value("ipv4").toString();
+            upstreamChannel = object.value("upstream_channel").toString();
+            upstreamFrequency = object.value("upstream_frequency").toString();
             server = object.value("sunshine").toString();
             monitor = object.value("monitor").toString();
             const auto hotspot = object.value("hotspot").toObject();
             apIp = hotspot.value("ip").toString();
+            apBackend = hotspot.value("backend").toString();
             apSsid = hotspot.value("ssid").toString();
             apChannel = hotspot.value("channel").toString();
             apInternet = hotspot.value("internet").toString();

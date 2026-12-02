@@ -83,6 +83,7 @@ nix flake update dotfiles
 - [UGA OpenConnect VPN](docs/uga-vpn.md)
 - [Positron on Slurm (Sapelo2)](docs/positron-slurm.md)
 - [LG Gram touchpad Fn+F5 and status LED](docs/gram-touchpad.md)
+- [Gram wireless iPad display](docs/ipad-display.md)
 - [HOP packaging and execution](docs/hop.md)
 - [KakaoTalk with Bottles](docs/kakaotalk-bottles.md)
 

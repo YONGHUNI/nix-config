@@ -2,7 +2,7 @@
 
 ## Scope and operation
 
-The LG Gram uses KDE Plasma Wayland, a KRFB virtual output (`Virtual-iPad`, 2732x2048 at 60 Hz), Sunshine (KWin capture, VAAPI encoding, audio disabled) and Moonlight on the iPad. KDE remembers the display scale. The network supervisor is independent of the display capture path.
+The LG Gram uses KDE Plasma Wayland, a KRFB virtual output (`Virtual-iPad`, 1664x1248 at a target 60 Hz, forced KDE scale 1.25), Sunshine (KWin capture, VAAPI encoding, audio disabled) and Moonlight on the iPad. This 4:3 resolution has approximately the same pixel count as 1920x1080 and 37.1% of the original 2732x2048 pixel count. Actual graphics performance at the new resolution remains to be measured. The network supervisor is independent of the display capture path.
 
 | Mode | Network | Internet sharing |
 | --- | --- | --- |
@@ -83,6 +83,8 @@ ipad-display start shared
 ```
 
 ### Gram test record (December 2, 2026)
+
+The following historical tests used the original 2732x2048 virtual output.
 
 NixOS 26.05.20261122.0dc498b, kernel 6.18.64, Intel UHD 620, Plasma/KWin 6.6.6, KRFB 26.04.3, PipeWire 1.6.6. Build and switch of runtime commit `b03a941` passed.
 

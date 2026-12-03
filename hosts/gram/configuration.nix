@@ -16,8 +16,8 @@
 
   services.ipad-display = {
     enable = true;
-    resolution = "1664x1248";
-    scale = "1.25";
+    resolution = "1920x1440";
+    scale = "1.5";
     upstreamInterface = "wlp0s20f3";
     ssid = "Gram-Display";
     prefix = "10.42.0";

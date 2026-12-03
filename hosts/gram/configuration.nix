@@ -16,8 +16,8 @@
 
   services.ipad-display = {
     enable = true;
-    resolution = "2732x2048";
-    scale = null; # Let KDE remember the user-selected display scale.
+    resolution = "1664x1248";
+    scale = "1.25";
     upstreamInterface = "wlp0s20f3";
     ssid = "Gram-Display";
     prefix = "10.42.0";

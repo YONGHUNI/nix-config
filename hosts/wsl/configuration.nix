@@ -9,11 +9,6 @@
   wsl.enable = true;
   wsl.defaultUser = "yhsuh";
 
-  nix.gc = {
-    automatic = true;
-    options = "--delete-older-than 7d";
-  };
-
   # Shell aliases
   programs.bash.shellAliases = {
     nrs = "sudo nixos-rebuild switch --flake ~/nix-config#wsl";

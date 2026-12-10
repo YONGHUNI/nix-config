@@ -52,16 +52,32 @@
       ...
     }:
     let
-      commonNixModule = {
+      commonNixModule = { lib, ... }: {
         nixpkgs.config.allowUnfree = true;
 
-        nix.settings = {
-          experimental-features = [
-            "nix-command"
-            "flakes"
-          ];
+        nix = {
+          settings = {
+            experimental-features = [
+              "nix-command"
+              "flakes"
+            ];
 
-          auto-optimise-store = true;
+            auto-optimise-store = true;
+          };
+
+          gc = {
+            automatic = true;
+            dates = "03:15";
+            persistent = true;
+            options = lib.mkDefault "--delete-older-than 30d";
+          };
+        };
+
+        # Reduce contention with interactive and research workloads.
+        systemd.services.nix-gc.serviceConfig = {
+          Nice = 10;
+          IOSchedulingClass = "best-effort";
+          IOSchedulingPriority = 7;
         };
       };
     in

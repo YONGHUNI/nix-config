@@ -331,16 +331,6 @@
   # Install firefox.
   programs.firefox.enable = true;
 
-  # nix gc settings
-  nix = {
-    gc = {
-      automatic = true;
-      dates = "weekly";
-      options = "--delete-older-than 30d";
-    };
-
-  };
-
   # List packages installed in system profile. To search, run:
   # $ nix search wget
   environment.systemPackages = with pkgs; [

@@ -118,5 +118,8 @@ in
     };
   };
 
+  # Retain rollback generations longer for critical network infrastructure.
+  nix.gc.options = "--delete-older-than 90d";
+
   system.stateVersion = "26.05";
 }

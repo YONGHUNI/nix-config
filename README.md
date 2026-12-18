@@ -13,7 +13,7 @@ This repository contains reproducible system configuration for my laptop, resear
 | `nixos-dns` | DNS / reverse-proxy LXC | AdGuard Home, local `home.arpa` DNS, Caddy HTTPS reverse proxy |
 | `wsl` | NixOS-WSL environment | Generic command-line and development environment |
 
-The Gram, research VM, and DNS container currently use the NixOS 26.05 package set. WSL remains on its separately pinned NixOS 25.11 package set.
+The DNS container uses the NixOS 26.11 package set. The Gram and research VM use NixOS 26.05, and WSL uses its separately pinned NixOS 25.11 package set.
 
 ## Design
 

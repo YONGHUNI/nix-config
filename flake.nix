@@ -2,8 +2,11 @@
   description = "Yonghun's NixOS configurations";
 
   inputs = {
-    # Laptop: current NixOS release
+    # Gram laptop and research VM
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+
+    # DNS container uses its own release during the staged upgrade
+    nixpkgs-dns.url = "github:NixOS/nixpkgs/nixos-26.11";
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
 
     # Preserve the existing WSL package version for now
@@ -17,6 +20,11 @@
     home-manager = {
       url = "github:nix-community/home-manager/release-26.05";
       inputs.nixpkgs.follows = "nixpkgs";
+    };
+
+    home-manager-dns = {
+      url = "github:nix-community/home-manager/release-26.11";
+      inputs.nixpkgs.follows = "nixpkgs-dns";
     };
 
     plasma-manager = {
@@ -41,10 +49,12 @@
   outputs =
     {
       nixpkgs,
+      nixpkgs-dns,
       nixpkgs-unstable,
       nixpkgs-wsl,
       nixos-wsl,
       home-manager,
+      home-manager-dns,
       plasma-manager,
       nix-flatpak,
       dotfiles,
@@ -167,14 +177,14 @@
             }
           ];
         };
-        nixos-dns = nixpkgs.lib.nixosSystem {
+        nixos-dns = nixpkgs-dns.lib.nixosSystem {
           system = "x86_64-linux";
 
           modules = [
             commonNixModule
             ./hosts/nixos-dns/configuration.nix
 
-            home-manager.nixosModules.home-manager
+            home-manager-dns.nixosModules.home-manager
 
             {
               home-manager.useGlobalPkgs = true;

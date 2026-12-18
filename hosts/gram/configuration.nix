@@ -63,8 +63,6 @@
   boot.loader.systemd-boot.enable = true;
   boot.loader.efi.canTouchEfiVariables = true;
 
-  boot.initrd.systemd.enable = true;
-
   boot.initrd.luks.devices."luks-502dd682-dcf9-4c70-afb1-1846fb3419ff".device =
     "/dev/disk/by-uuid/502dd682-dcf9-4c70-afb1-1846fb3419ff";
 

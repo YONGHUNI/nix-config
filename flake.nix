@@ -2,8 +2,11 @@
   description = "Yonghun's NixOS configurations";
 
   inputs = {
-    # Laptop: current NixOS release
+    # Research VM and DNS container
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+
+    # Gram uses its own release during the staged upgrade
+    nixpkgs-gram.url = "github:NixOS/nixpkgs/nixos-26.11";
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
 
     # Preserve the existing WSL package version for now
@@ -19,10 +22,15 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
+    home-manager-gram = {
+      url = "github:nix-community/home-manager/release-26.11";
+      inputs.nixpkgs.follows = "nixpkgs-gram";
+    };
+
     plasma-manager = {
       url = "github:nix-community/plasma-manager";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.home-manager.follows = "home-manager";
+      inputs.nixpkgs.follows = "nixpkgs-gram";
+      inputs.home-manager.follows = "home-manager-gram";
     };
 
     nix-flatpak.url = "github:gmodena/nix-flatpak";
@@ -41,10 +49,12 @@
   outputs =
     {
       nixpkgs,
+      nixpkgs-gram,
       nixpkgs-unstable,
       nixpkgs-wsl,
       nixos-wsl,
       home-manager,
+      home-manager-gram,
       plasma-manager,
       nix-flatpak,
       dotfiles,
@@ -97,14 +107,14 @@
         };
 
         # LG Gram laptop
-        gram = nixpkgs.lib.nixosSystem {
+        gram = nixpkgs-gram.lib.nixosSystem {
           system = "x86_64-linux";
 
           modules = [
             commonNixModule
             ./hosts/gram/configuration.nix
 
-            home-manager.nixosModules.home-manager
+            home-manager-gram.nixosModules.home-manager
 
             {
               home-manager.useGlobalPkgs = true;
